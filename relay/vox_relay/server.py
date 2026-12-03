@@ -39,6 +39,10 @@ log = logging.getLogger("vox_relay")
 
 AUTH_TIMEOUT = 10.0
 HEARTBEAT = 25.0  # Cloudflare coupe une connexion muette au bout de 100 s.
+# Accusé de réception de l'audio (`ack`) : le téléphone ne peut pas savoir
+# autrement ce qui est vraiment arrivé (Chrome annonce « parti » dès que les
+# données quittent la page, même si le réseau les retient ensuite).
+ACK_EVERY = 8000  # octets, une demi-seconde d'audio µ-law
 MAX_MESSAGE = 256 * 1024
 
 # Codes de fermeture (plage 4000-4999 réservée aux applications).
@@ -70,6 +74,7 @@ class _Take:
         self.audio = 0
         self.dropped = 0
         self.last_audio = 0.0
+        self.acked = 0
 
     def since(self, moment: float) -> str:
         return f"{time.monotonic() - moment:.1f}s" if moment else "-"
@@ -213,7 +218,9 @@ async def _serve_phone(
         "présent" if room.computer else "absent",
     )
 
-    await _send(me, {"t": "ready", "id": me.fingerprint, "computer": _computer_state(room)})
+    await _send(
+        me, {"t": "ready", "id": me.fingerprint, "computer": _computer_state(room), "acks": True}
+    )
     if me.authorized:
         await _send(room.computer, {"t": "phone", "online": True, **_phone_info(me)})
 
@@ -240,6 +247,9 @@ async def _serve_phone(
                     take.audio += len(message.data)
                     take.last_audio = time.monotonic()
                     await _send_bytes(room.computer, message.data)
+                    if take.audio - take.acked >= ACK_EVERY:
+                        take.acked = take.audio
+                        await _send(me, {"t": "ack", "bytes": take.audio})
                 else:
                     take.dropped += len(message.data)
                 continue
@@ -250,10 +260,21 @@ async def _serve_phone(
                 continue
             kind = payload["t"]
             if kind == "start":
+                previous = room.speaker
+                if previous is not None and previous is not me and previous.fingerprint == me.fingerprint:
+                    # Le même téléphone renvoie sa prise sur une connexion neuve
+                    # (l'ancienne est figée) : l'ordinateur repart de zéro.
+                    log.info("%s reprise sur une nouvelle connexion", tag)
+                    await _send(room.computer, {"t": "cancel", "from": me.fingerprint})
                 room.speaker = me
                 take.started = time.monotonic()
-                take.audio = take.dropped = 0
-                log.info("%s début de prise (%s)", tag, payload.get("codec", "pcm16"))
+                take.audio = take.dropped = take.acked = 0
+                log.info(
+                    "%s début de prise (%s%s)",
+                    tag,
+                    payload.get("codec", "pcm16"),
+                    f", essai {payload['retry']}" if isinstance(payload.get("retry"), int) else "",
+                )
             elif kind in {"stop", "cancel"} and room.speaker is not me:
                 log.info(
                     "%s %s IGNORÉ : ce téléphone n'est pas celui qui parle (%s)",
@@ -274,6 +295,8 @@ async def _serve_phone(
                 )
             payload["from"] = me.fingerprint
             await _send(room.computer, payload)
+            if kind == "stop":
+                await _send(me, {"t": "ack", "bytes": take.audio, "stop": True})
             if kind in {"stop", "cancel"}:
                 room.speaker = None
     finally:
@@ -289,7 +312,12 @@ async def _serve_phone(
         if room.speaker is me:
             room.speaker = None
             await _send(room.computer, {"t": "cancel", "from": me.fingerprint})
-        if me.authorized:
+        # Le même téléphone peut avoir une autre connexion encore vivante (une
+        # neuve, ouverte pendant que celle-ci était figée) : il reste en ligne.
+        still_here = any(
+            phone.authorized and phone.fingerprint == me.fingerprint for phone in room.phones
+        )
+        if me.authorized and not still_here:
             await _send(room.computer, {"t": "phone", "online": False, **_phone_info(me)})
         registry.release(room)
 

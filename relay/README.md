@@ -84,6 +84,8 @@ Premier message de chaque connexion (10 s au plus) :
 | ordinateur → téléphones | `state` `{state, text?, message?}` | `listening`, `transcribing`, `rewording`, `instructing`, `done`, `review`, `idle`, `busy`, `error` |
 | ordinateur → téléphones | `notice` `{message}` | Information courte (« Rien capté. ») |
 | les deux → relais | `ping` | Le relais répond `pong` (connexion encore vivante ?) |
+| relais → téléphone | `ack` `{bytes, stop?}` | Audio de la prise arrivé au relais |
+| téléphone → relais | `trace` `{e, at, …}` | Étape de la page, pour le journal (jamais transmis) |
 
 Le relais ajoute `from` (empreinte de l'expéditeur) à ce qu'il transmet à
 l'ordinateur. Codes de fermeture : 4001 authentification refusée, 4003
@@ -101,22 +103,30 @@ traîne plus de 3 s, l'écran affiche « Connexion… ». Au retour au premier p
 un `ping` vérifie la connexion et la remplace aussitôt si elle ne répond plus
 en 1,5 s. Le micro est ouvert dès l'ouverture quand il est déjà autorisé.
 
-## Réseau lent
+## Réseau lent ou connexion figée
 
-L'audio part en direct pendant la prise. Si le réseau ne suit pas, il
-s'accumule dans le téléphone (`Link.backlog` : file d'attente et
-`bufferedAmount`) :
+L'audio part en direct pendant la prise. Sur un réseau mobile faible, il peut
+s'accumuler, et une connexion peut même se figer sans se fermer : Chrome
+annonce alors tout « parti » (`bufferedAmount` à 0) alors que rien n'arrive.
+Constaté le 03/12/2026 : un vocal perdu après 70 s sans rien recevoir.
 
-* pendant la prise, l'indication affiche « réseau lent » au-delà de 2 s de
-  retard ;
-* après le lâcher, « Envoi… » affiche le pourcentage déjà parti ; le délai
-  d'attente de l'ordinateur (60 s) ne commence qu'une fois tout envoyé ; sans
-  aucun progrès pendant 30 s : « L'envoi ne passe plus » ;
-* la sonde du retour au premier plan attend tant que l'envoi avance (une
-  connexion lente n'est pas morte) ;
-* si la connexion tombe avec une prise en route, le relais l'annule sur
-  l'ordinateur et le téléphone l'affiche (« Connexion coupée : dictée
-  perdue »), au lieu de tourner sans fin.
+* Le relais **accuse réception** de l'audio (`ack {bytes}` toutes les 8000
+  octets, et `ack {bytes, stop: true}` à la fin). Le téléphone sait ainsi ce
+  qui est vraiment arrivé ; `ready` annonce `acks: true`.
+* Le téléphone **garde toute la prise** en mémoire. Sans accusé pendant 6 s
+  alors qu'il reste à envoyer, la connexion est jugée figée : il en ouvre une
+  neuve et renvoie la prise entière (`start {retry: n}`, l'audio, `stop`),
+  jusqu'à 3 fois. Pendant la prise, l'indication passe à « réseau coupé, envoi
+  à la fin » et l'enregistrement continue.
+* Le relais accepte qu'une nouvelle connexion du **même téléphone** reprenne la
+  prise : il annule d'abord l'ancienne sur l'ordinateur ; ce qui traîne encore
+  sur l'ancienne connexion n'est plus relayé, et sa fermeture n'annonce pas le
+  téléphone hors ligne tant qu'une autre connexion reste ouverte.
+* « Envoi… » affiche le pourcentage arrivé ; le délai d'attente de
+  l'ordinateur (60 s) ne commence qu'une fois tout arrivé.
+* Le journal du relais note chaque prise (début, fin ou refus, audio reçu,
+  reprise, déconnexion) et les étapes vues par la page (`trace`), avec l'heure
+  du téléphone : jamais le son ni le texte.
 
 ## Développement
 

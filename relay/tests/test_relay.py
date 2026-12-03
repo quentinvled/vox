@@ -55,6 +55,7 @@ async def test_paired_phone_reaches_computer(client) -> None:
         "t": "ready",
         "id": fingerprint(token),
         "computer": {"online": True, "name": "PC"},
+        "acks": True,
     }
     assert await _json(computer) == {
         "t": "phone",
@@ -72,6 +73,8 @@ async def test_paired_phone_reaches_computer(client) -> None:
     assert audio.type == WSMsgType.BINARY
     assert audio.data == b"\x01\x02" * 800
     assert (await _json(computer))["t"] == "stop"
+    # Le téléphone apprend que tout est arrivé.
+    assert await _json(phone) == {"t": "ack", "bytes": 1600, "stop": True}
 
     await computer.send_json({"t": "state", "state": "done", "text": "Bonjour"})
     assert await _json(phone) == {"t": "state", "state": "done", "text": "Bonjour"}
@@ -198,3 +201,55 @@ async def test_traces_are_logged_not_forwarded(client, caplog) -> None:
     assert "secret" not in journal  # seuls les champs prévus sont écrits
     assert "début de prise (mulaw)" in journal
     assert "stop reçu après" in journal
+
+
+async def test_audio_is_acknowledged_as_it_arrives(client) -> None:
+    secret, token = _token(), _token()
+    computer = await _computer(client, secret, [fingerprint(token)])
+    phone = await _phone(client, room_for_secret(secret), token)
+    await _json(phone)
+    await _json(computer)
+
+    await phone.send_json({"t": "start", "mode": "dictation", "codec": "mulaw"})
+    for _ in range(10):
+        await phone.send_bytes(bytes(1280))
+    assert await _json(phone) == {"t": "ack", "bytes": 8960}
+
+
+async def test_same_phone_takes_its_capture_over_on_a_new_connection(client) -> None:
+    secret, token = _token(), _token()
+    computer = await _computer(client, secret, [fingerprint(token)])
+    room = room_for_secret(secret)
+    stuck = await _phone(client, room, token)
+    await _json(stuck)
+    await _json(computer)
+    await stuck.send_json({"t": "start", "mode": "dictation"})
+    assert (await _json(computer))["t"] == "start"
+
+    # L'ancienne connexion est figée : le téléphone renvoie tout sur une neuve.
+    fresh = await _phone(client, room, token)
+    await _json(fresh)
+    assert (await _json(computer))["t"] == "phone"
+    await fresh.send_json({"t": "start", "mode": "dictation", "retry": 1})
+    await fresh.send_bytes(b"voix")
+    await fresh.send_json({"t": "stop"})
+    assert await _json(computer) == {"t": "cancel", "from": fingerprint(token)}
+    assert (await _json(computer))["t"] == "start"
+    assert (await computer.receive(timeout=2)).data == b"voix"
+    assert (await _json(computer))["t"] == "stop"
+
+    # Ce qui traîne encore sur l'ancienne connexion n'est plus relayé, et sa
+    # fermeture n'annule pas la prise reprise.
+    await stuck.send_bytes(b"vieux")
+    await stuck.close()
+    with pytest.raises(TimeoutError):
+        await computer.receive(timeout=0.5)
+
+    # La dernière connexion partie, le téléphone est bien annoncé hors ligne.
+    await fresh.close()
+    assert await _json(computer) == {
+        "t": "phone",
+        "online": False,
+        "id": fingerprint(token),
+        "name": "iPhone",
+    }

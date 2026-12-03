@@ -9,7 +9,7 @@
 // tout de suite et le bouton répond avant même que la connexion soit établie ;
 // ce qui est dit part dès qu'elle l'est.
 
-import { Link } from "./link.js?v=1.3.1";
+import { Link } from "./link.js?v=1.4.0";
 import { Mic, micPermission } from "./mic.js";
 import {
   cachedComputer,
@@ -23,7 +23,7 @@ import {
 } from "./pairing.js";
 import { Scanner } from "./scanner.js";
 
-const VERSION = "1.3.1";
+const VERSION = "1.4.0";
 const OPTIMISTIC_MS = 3000;
 const MIC_KEY = "vox.micAllowed";
 const TAP_MS = 280;
@@ -34,6 +34,11 @@ const SEND_STALL_MS = 30000;
 // Au-delà de ce retard (en secondes d'audio), on montre que le réseau peine.
 const SLOW_SECONDS = 2;
 const BYTES_PER_SECOND = { mulaw: 16000, pcm16: 32000 };
+// Le relais accuse réception de l'audio (`ack`). Sans accusé pendant ce temps
+// alors qu'il reste à envoyer, la connexion est figée : la prise entière est
+// renvoyée sur une connexion neuve (elle est gardée sur le téléphone).
+const ACK_STALL_MS = 6000;
+const MAX_ATTEMPTS = 3;
 
 const $ = (selector) => document.querySelector(selector);
 const body = document.body;
@@ -104,6 +109,10 @@ const state = {
   // La fin de prise est partie du bouton mais pas encore du téléphone.
   sending: false,
   lastStatus: "",
+  // Prise en cours ou dernière prise : tout son audio, pour pouvoir la renvoyer.
+  take: null,
+  // Le relais envoie des accusés de réception (sinon : ancien relais).
+  acks: false,
   installPrompt: null,
   wakeLock: null,
 };
@@ -172,7 +181,7 @@ function idleHint() {
 }
 
 function settle() {
-  if (state.capture) return;
+  if (state.capture || state.sending) return;
   // Une erreur reste lisible jusqu'à son effacement programmé (setPhase).
   if (state.phase === "error") return;
   if (["working", "done", "review", "error"].includes(state.phase) && canTalk()) {
@@ -292,7 +301,13 @@ function startClock(capture) {
     if (state.capture !== capture) return clearInterval(state.timers.clock);
     const seconds = Math.floor((performance.now() - capture.startedAt) / 1000);
     const clock = `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, "0")}`;
-    const slow = state.link.backlog > SLOW_SECONDS * BYTES_PER_SECOND[state.codec] ? " · réseau lent" : "";
+    watchCapture();
+    const take = state.take;
+    const slow = take?.broken
+      ? " · réseau coupé, envoi à la fin"
+      : backlogBytes() > SLOW_SECONDS * BYTES_PER_SECOND[state.codec]
+        ? " · réseau lent"
+        : "";
     setHint(capture.latched ? `Touche pour envoyer · ${clock}${slow}` : `J’écoute · ${clock}${slow}`);
   }, 500);
 }
@@ -382,6 +397,17 @@ function allowMic() {
 function begin(capture) {
   capture.live = true;
   state.codec = state.codecs.includes("mulaw") ? "mulaw" : "pcm16";
+  state.take = {
+    codec: state.codec,
+    mode: state.mode,
+    chunks: [],
+    bytes: 0,
+    acked: 0,
+    ackAt: performance.now(),
+    broken: false,
+    delivered: false,
+    attempts: 0,
+  };
   const start = { t: "start", mode: state.mode, rate: 16000 };
   if (state.codec === "mulaw") start.codec = "mulaw";
   state.link.send(start, { queue: true });
@@ -429,7 +455,10 @@ function onPointerCancel(event) {
 function switchMode(mode) {
   setMode(mode);
   vibrate(8);
-  if (state.capture?.live) state.link.send({ t: "mode", mode }, { queue: true });
+  if (state.capture?.live) {
+    if (state.take) state.take.mode = mode;
+    state.link.send({ t: "mode", mode }, { queue: true });
+  }
 }
 
 function endCapture() {
@@ -459,24 +488,55 @@ async function finish() {
     // Le micro a lâché : on envoie quand même ce qui est déjà parti.
   }
   if (!state.sending) return; // Connexion perdue entre-temps (voir onLost).
+  if (state.take?.broken) {
+    resend("coupée pendant la prise");
+    return;
+  }
   state.link.send({ t: "stop" }, { queue: true });
   trace("stop", { waited: Math.round(performance.now() - stopping), backlog: state.link.backlog });
   watchSending();
 }
 
+// Ce qui n'est pas encore arrivé au relais : d'après ses accusés de
+// réception, sinon d'après le navigateur (ancien relais).
+function backlogBytes() {
+  const take = state.take;
+  if (acknowledged()) return Math.max(0, take.bytes - take.acked);
+  return state.link.backlog;
+}
+
+function acknowledged() {
+  return Boolean((state.acks || state.link?.acks) && state.take);
+}
+
+// Pendant la prise : une connexion figée est abandonnée tout de suite. La
+// prise continue sur le téléphone et partira en entier au lâcher.
+function watchCapture() {
+  const take = state.take;
+  if (!acknowledged() || take.broken) return;
+  const behind = backlogBytes() > 3 * BYTES_PER_SECOND[take.codec];
+  if (behind && performance.now() - take.ackAt > ACK_STALL_MS) {
+    take.broken = true;
+    trace("broken", { backlog: backlogBytes() });
+    state.link.restart();
+  }
+}
+
 // Suit l'envoi de ce qui reste (réseau lent) : le délai d'attente de
-// l'ordinateur ne commence qu'une fois tout parti.
+// l'ordinateur ne commence qu'une fois tout arrivé au relais.
 function watchSending() {
   clearInterval(state.timers.send);
-  const total = state.link.backlog;
-  const showPercent = total > 0.5 * BYTES_PER_SECOND[state.codec];
-  let last = total;
+  const take = state.take;
+  const total = acknowledged() ? take.bytes : state.link.backlog;
+  const showPercent = backlogBytes() > BYTES_PER_SECOND[state.codec];
+  let last = backlogBytes();
   let progressAt = performance.now();
   const began = progressAt;
   const tick = () => {
     if (!state.sending) return stopSending();
-    const left = state.link.backlog;
-    if (left === 0) {
+    const left = backlogBytes();
+    const done = acknowledged() ? take.delivered : left === 0;
+    if (done) {
       stopSending();
       trace("sent", { waited: Math.round(performance.now() - began), backlog: total });
       armWorkTimeout();
@@ -485,20 +545,56 @@ function watchSending() {
     if (left < last) {
       last = left;
       progressAt = performance.now();
-    } else if (performance.now() - progressAt > SEND_STALL_MS) {
+    } else if (acknowledged() && performance.now() - take.ackAt > ACK_STALL_MS) {
+      stopSending();
+      resend("envoi figé");
+      return;
+    } else if (!acknowledged() && performance.now() - progressAt > SEND_STALL_MS) {
       stopSending();
       trace("stall", { backlog: left });
-      setMode(state.baseMode);
-      setPhase("error", "L’envoi ne passe plus : vérifie le réseau", { quietAfter: 6000 });
-      vibrate([30, 60, 30]);
+      fail("L’envoi ne passe plus : vérifie le réseau");
       return;
     }
-    if (showPercent && state.phase === "working") {
+    if (showPercent && state.phase === "working" && total > 0) {
       setHint(`Envoi… ${Math.min(99, Math.round((1 - left / total) * 100))} %`);
     }
   };
   state.timers.send = setInterval(tick, 250);
   tick();
+}
+
+// Renvoie la prise entière sur une connexion neuve : rien n'est perdu tant
+// que le réseau finit par passer.
+function resend(reason) {
+  const take = state.take;
+  if (!take) return;
+  take.attempts += 1;
+  trace("resend", { state: reason, backlog: take.bytes });
+  if (take.attempts > MAX_ATTEMPTS) {
+    fail("Réseau trop faible : dictée non envoyée");
+    return;
+  }
+  take.acked = 0;
+  take.delivered = false;
+  take.broken = false;
+  take.ackAt = performance.now();
+  state.sending = true;
+  state.link.restart();
+  const start = { t: "start", mode: take.mode, rate: 16000, retry: take.attempts };
+  if (take.codec === "mulaw") start.codec = "mulaw";
+  state.link.send(start, { queue: true });
+  for (const chunk of take.chunks) state.link.send(chunk, { queue: true });
+  state.link.send({ t: "stop" }, { queue: true });
+  setPhase("working", "Réseau lent : nouvel envoi…");
+  watchSending();
+}
+
+function fail(message) {
+  stopSending();
+  clearTimeout(state.timers.work);
+  setMode(state.baseMode);
+  setPhase("error", message, { quietAfter: 6000 });
+  vibrate([30, 60, 30]);
 }
 
 function stopSending() {
@@ -509,6 +605,18 @@ function stopSending() {
 // La connexion est tombée avec une prise en route : le relais l'a annulée sur
 // l'ordinateur. On le dit, plutôt que de laisser tourner « Envoi… ».
 function onLost() {
+  const take = state.take;
+  if (state.capture?.live && acknowledged()) {
+    // La prise continue sur le téléphone : elle partira en entier au lâcher.
+    take.broken = true;
+    trace("broken", { backlog: backlogBytes() });
+    return;
+  }
+  if (state.sending && acknowledged()) {
+    stopSending();
+    setTimeout(() => resend("connexion perdue"), 0);
+    return;
+  }
   if (state.capture?.live) {
     state.mic.cancel();
     endCapture();
@@ -543,7 +651,14 @@ function encodeMulaw(buffer) {
 }
 
 function sendAudio(pcm) {
-  state.link.send(state.codec === "mulaw" ? encodeMulaw(pcm) : pcm, { queue: true });
+  const data = state.codec === "mulaw" ? encodeMulaw(pcm) : pcm;
+  const take = state.take;
+  if (take) {
+    take.chunks.push(data);
+    take.bytes += data.byteLength;
+    if (take.broken) return; // Partira en entier au lâcher.
+  }
+  state.link.send(data, { queue: true });
 }
 
 function cancel() {
@@ -572,6 +687,16 @@ function armWorkTimeout() {
 // Messages de l'ordinateur
 // ---------------------------------------------------------------------
 function onMessage({ detail: message }) {
+  if (message.t === "ack") {
+    state.acks = true;
+    const take = state.take;
+    if (take && typeof message.bytes === "number" && message.bytes >= take.acked) {
+      take.acked = message.bytes;
+      take.ackAt = performance.now();
+      if (message.stop) take.delivered = true;
+    }
+    return;
+  }
   if (message.t === "caps") {
     state.codecs = Array.isArray(message.codecs) ? message.codecs : [];
     return;

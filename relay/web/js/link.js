@@ -8,8 +8,9 @@
 //                                  en route : la prise en cours est perdue
 
 const CLOSE_NOT_ALLOWED = 4003;
-const MAX_QUEUE_BYTES = 4 * 1024 * 1024;
-const PROBE_MS = 1500;
+const MAX_QUEUE_BYTES = 8 * 1024 * 1024;
+// Sur un réseau mobile faible, une réponse peut mettre 2 s à revenir.
+const PROBE_MS = 4000;
 const PROBE_MAX_MS = 30000;
 const CONNECT_MS = 8000;
 
@@ -29,6 +30,7 @@ export class Link extends EventTarget {
     this.stopped = false;
     this.probeTimer = 0;
     this.connectTimer = 0;
+    this.acks = false;
   }
 
   get online() {
@@ -127,6 +129,8 @@ export class Link extends EventTarget {
       this.ready = true;
       this.retry = 0;
       this.computer = message.computer;
+      // Le relais accuse réception de l'audio (versions récentes).
+      this.acks = Boolean(message.acks);
       if (!this.computer.online) this.dropQueue();
       this.emitStatus("open");
       this.flush();
@@ -195,7 +199,16 @@ export class Link extends EventTarget {
     this.connect();
   }
 
-  detach() {
+  // Connexion neuve sans signaler de perte : l'appelant renvoie lui-même ce
+  // qui était en route (connexion figée).
+  restart() {
+    if (this.stopped) return;
+    this.retry = 0;
+    this.detach({ silent: true });
+    this.connect();
+  }
+
+  detach({ silent = false } = {}) {
     clearTimeout(this.retryTimer);
     clearTimeout(this.probeTimer);
     clearTimeout(this.connectTimer);
@@ -205,7 +218,7 @@ export class Link extends EventTarget {
     this.socket = null;
     this.ready = false;
     socket?.close(1000);
-    if (lost && !this.stopped) this.dispatchEvent(new CustomEvent("lost"));
+    if (lost && !silent && !this.stopped) this.dispatchEvent(new CustomEvent("lost"));
   }
 
   // JSON ou ArrayBuffer. Pendant une prise, ce qui ne peut pas partir tout de
