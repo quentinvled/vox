@@ -271,6 +271,10 @@ class StreamRecorder:
         self._max_peak = 0.0
         self._hit_max = False
         self._odd = b""
+        # « pcm16 » (brut) ou « mulaw » (G.711, deux fois plus leger) :
+        # `incoming_codec` vaut pour la prochaine prise, `codec` pour la prise en cours.
+        self.incoming_codec = "pcm16"
+        self.codec = "pcm16"
 
     @property
     def level(self) -> float:
@@ -296,6 +300,8 @@ class StreamRecorder:
         return time.monotonic() - self._started_at if self._active else 0.0
 
     def start(self) -> None:
+        # Format annonce par le telephone dans son message `start` (phone.py).
+        self.codec = self.incoming_codec
         self._chunks = []
         self._size = 0
         self._odd = b""
@@ -309,6 +315,8 @@ class StreamRecorder:
         """Ajoute un paquet recu. Ignore tout ce qui arrive hors d'une prise."""
         if not self._active or not data:
             return
+        if self.codec == "mulaw":
+            data = decode_mulaw(bytes(data))
         data = self._odd + bytes(data)
         cut = len(data) - (len(data) % 2)
         data, self._odd = data[:cut], data[cut:]
@@ -340,6 +348,25 @@ class StreamRecorder:
         self._level = 0.0
         self._chunks = []
         self._size = 0
+
+
+def _mulaw_table() -> np.ndarray:
+    """Les 256 valeurs G.711 µ-law, en echantillons 16 bits."""
+    table = np.zeros(256, dtype=np.int16)
+    for code in range(256):
+        u = ~code & 0xFF
+        exponent = (u >> 4) & 0x07
+        sample = ((((u & 0x0F) << 3) + 0x84) << exponent) - 0x84
+        table[code] = -sample if u & 0x80 else sample
+    return table
+
+
+_MULAW = _mulaw_table()
+
+
+def decode_mulaw(data: bytes) -> bytes:
+    """µ-law (un octet par echantillon, encode par la page du telephone) -> PCM 16 bits."""
+    return _MULAW[np.frombuffer(data, dtype=np.uint8)].tobytes()
 
 
 def _encode_wav(samples: np.ndarray, samplerate: int) -> bytes:

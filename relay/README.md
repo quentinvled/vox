@@ -55,8 +55,10 @@ relais sans y être conservé.
 
 ## Protocole (`/ws`)
 
-Messages texte : JSON avec un champ `t`. Audio : messages binaires, PCM 16 bits
-little-endian, 16 kHz, mono, du téléphone qui parle vers l'ordinateur.
+Messages texte : JSON avec un champ `t`. Audio : messages binaires, 16 kHz,
+mono, du téléphone qui parle vers l'ordinateur, en **µ-law** (G.711, un octet
+par échantillon, 128 kbit/s) si l'ordinateur l'a annoncé par `caps`, sinon en
+PCM 16 bits little-endian (256 kbit/s, anciennes versions).
 
 Premier message de chaque connexion (10 s au plus) :
 
@@ -72,7 +74,8 @@ Premier message de chaque connexion (10 s au plus) :
 | ordinateur → relais | `allow` `{allowed}` | Nouvelle liste autorisée |
 | relais → téléphone | `ready` `{id, computer: {online, name}}` | Authentifié |
 | relais → téléphone | `computer` `{online, name}` | Ordinateur arrivé / parti |
-| téléphone → ordinateur | `start` `{mode}` | Début de prise (`dictation` ou `instruction`) |
+| ordinateur → téléphone | `caps` `{codecs}` | Formats audio lus par l'ordinateur (`mulaw`, `pcm16`), envoyé à chaque arrivée du téléphone |
+| téléphone → ordinateur | `start` `{mode, codec?}` | Début de prise (`dictation` ou `instruction`) ; `codec: "mulaw"` si choisi, absent = PCM |
 | téléphone → ordinateur | binaire | Audio de la prise |
 | téléphone → ordinateur | `mode` `{mode}` | Bascule pendant la prise |
 | téléphone → ordinateur | `stop` / `cancel` | Fin de prise / abandon |
@@ -97,6 +100,23 @@ l'ordinateur se révèle absent, la prise est abandonnée ; si la connexion
 traîne plus de 3 s, l'écran affiche « Connexion… ». Au retour au premier plan,
 un `ping` vérifie la connexion et la remplace aussitôt si elle ne répond plus
 en 1,5 s. Le micro est ouvert dès l'ouverture quand il est déjà autorisé.
+
+## Réseau lent
+
+L'audio part en direct pendant la prise. Si le réseau ne suit pas, il
+s'accumule dans le téléphone (`Link.backlog` : file d'attente et
+`bufferedAmount`) :
+
+* pendant la prise, l'indication affiche « réseau lent » au-delà de 2 s de
+  retard ;
+* après le lâcher, « Envoi… » affiche le pourcentage déjà parti ; le délai
+  d'attente de l'ordinateur (60 s) ne commence qu'une fois tout envoyé ; sans
+  aucun progrès pendant 30 s : « L'envoi ne passe plus » ;
+* la sonde du retour au premier plan attend tant que l'envoi avance (une
+  connexion lente n'est pas morte) ;
+* si la connexion tombe avec une prise en route, le relais l'annule sur
+  l'ordinateur et le téléphone l'affiche (« Connexion coupée : dictée
+  perdue »), au lieu de tourner sans fin.
 
 ## Développement
 

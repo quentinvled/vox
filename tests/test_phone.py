@@ -91,6 +91,50 @@ def test_stream_recorder_stops_at_the_limit() -> None:
     assert recorder.seconds == pytest.approx(1.6)
 
 
+def _mulaw(pcm: bytes) -> bytes:
+    """Meme encodage G.711 que relay/web/js/main.js (encodeMulaw)."""
+    out = bytearray()
+    for sample in np.frombuffer(pcm, dtype=np.int16).tolist():
+        sign = 0x80 if sample < 0 else 0
+        magnitude = min(-sample if sign else sample, 32635) + 0x84
+        exponent = 7
+        mask = 0x4000
+        while exponent > 0 and not magnitude & mask:
+            exponent -= 1
+            mask >>= 1
+        mantissa = (magnitude >> (exponent + 3)) & 0x0F
+        out.append(~(sign | (exponent << 4) | mantissa) & 0xFF)
+    return bytes(out)
+
+
+def test_mulaw_round_trip_is_close() -> None:
+    from vox.recorder import decode_mulaw
+
+    pcm = _pcm(0.2) + np.array([0, 1, -1, 32767, -32768, 1000, -1000], dtype=np.int16).tobytes()
+    original = np.frombuffer(pcm, dtype=np.int16).astype(np.int32)
+    decoded = np.frombuffer(decode_mulaw(_mulaw(pcm)), dtype=np.int16).astype(np.int32)
+    assert decoded.size == original.size
+    # µ-law garde environ 3 % d'erreur relative, quelques unites pres du silence.
+    assert np.all(np.abs(decoded - original) <= np.maximum(40, np.abs(original) * 0.04))
+
+
+def test_stream_recorder_decodes_mulaw() -> None:
+    recorder = StreamRecorder(max_seconds=10)
+    recorder.incoming_codec = "mulaw"
+    recorder.start()
+    data = _mulaw(_pcm(1.0))
+    for start in range(0, len(data), 1001):  # un octet par echantillon : rien a recoller
+        recorder.feed(data[start : start + 1001])
+    assert recorder.seconds == pytest.approx(1.0)
+    assert recorder.has_speech
+    with wave.open(io.BytesIO(recorder.stop())) as handle:
+        assert handle.getnframes() == 16000
+    recorder.incoming_codec = "pcm16"
+    recorder.start()
+    recorder.feed(_pcm(0.5))
+    assert recorder.seconds == pytest.approx(0.5)
+
+
 def test_silence_is_not_speech() -> None:
     recorder = StreamRecorder()
     recorder.start()
@@ -146,6 +190,18 @@ def test_capture_flow(link) -> None:
 
     assert events == ["start:instruction", "mode:dictation", "stop"]
     assert link.recorder.seconds == pytest.approx(0.5)
+
+
+def test_phone_learns_codecs_and_chooses_one(link) -> None:
+    _message(link, t="phone", id="a" * 32, name="iPhone", online=True)
+    assert {"t": "caps", "codecs": ["mulaw", "pcm16"], "to": "a" * 32} in link.sent
+
+    _message(link, t="start", mode="dictation", codec="mulaw", **{"from": "a" * 32})
+    assert link.recorder.incoming_codec == "mulaw"
+    _message(link, t="stop", **{"from": "a" * 32})
+    # Une ancienne page n'annonce rien : PCM brut.
+    _message(link, t="start", mode="dictation", **{"from": "a" * 32})
+    assert link.recorder.incoming_codec == "pcm16"
 
 
 def test_phone_leaving_mid_capture_cancels(link) -> None:

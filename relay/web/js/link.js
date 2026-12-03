@@ -4,10 +4,13 @@
 //   status   ({ link, computer })  link : "connecting" | "open" | "offline" | "unreachable"
 //   message  (objet JSON reçu de l'ordinateur)
 //   revoked  ()                    le relais refuse ce téléphone
+//   lost     ()                    une connexion s'est perdue avec des envois
+//                                  en route : la prise en cours est perdue
 
 const CLOSE_NOT_ALLOWED = 4003;
 const MAX_QUEUE_BYTES = 4 * 1024 * 1024;
 const PROBE_MS = 1500;
+const PROBE_MAX_MS = 30000;
 const CONNECT_MS = 8000;
 
 export class Link extends EventTarget {
@@ -30,6 +33,14 @@ export class Link extends EventTarget {
 
   get online() {
     return this.ready && this.computer.online;
+  }
+
+  // Octets pas encore partis : file d'attente, plus ce que le navigateur n'a
+  // pas encore envoyé sur le réseau (connexion lente).
+  get backlog() {
+    const socket = this.socket;
+    const buffered = socket && socket.readyState === WebSocket.OPEN ? socket.bufferedAmount : 0;
+    return this.queued + buffered;
   }
 
   // Connexion pas encore établie (ouverture de l'app, reprise) : on peut déjà
@@ -76,8 +87,15 @@ export class Link extends EventTarget {
       if (this.socket !== socket) return;
       clearTimeout(this.connectTimer);
       clearTimeout(this.probeTimer);
+      const wasReady = this.ready;
       this.socket = null;
       this.ready = false;
+      // Ce qui était parti sur cette connexion est perdu (le relais annule la
+      // prise) : le reste de la file n'a plus de sens.
+      if (wasReady) {
+        this.dropQueue();
+        this.dispatchEvent(new CustomEvent("lost"));
+      }
       if (event.code === CLOSE_NOT_ALLOWED) {
         this.stopped = true;
         this.dispatchEvent(new CustomEvent("revoked"));
@@ -134,10 +152,21 @@ export class Link extends EventTarget {
     if (socket.readyState !== WebSocket.OPEN || !this.ready) return;
     clearTimeout(this.probeTimer);
     socket.send(JSON.stringify({ t: "ping" }));
-    this.probeTimer = setTimeout(() => {
+    // La réponse arrive après tout ce qui attendait avant la sonde : tant que
+    // l'envoi avance, la connexion est lente, pas morte.
+    const started = performance.now();
+    let buffered = socket.bufferedAmount;
+    const check = () => {
       if (this.socket !== socket) return;
+      const now = socket.bufferedAmount;
+      if (now < buffered && performance.now() - started < PROBE_MAX_MS) {
+        buffered = now;
+        this.probeTimer = setTimeout(check, PROBE_MS);
+        return;
+      }
       this.reconnect();
-    }, PROBE_MS);
+    };
+    this.probeTimer = setTimeout(check, PROBE_MS);
   }
 
   close() {
@@ -156,11 +185,13 @@ export class Link extends EventTarget {
     clearTimeout(this.retryTimer);
     clearTimeout(this.probeTimer);
     clearTimeout(this.connectTimer);
+    const lost = this.ready || this.queue.length > 0;
     this.dropQueue();
     const socket = this.socket;
     this.socket = null;
     this.ready = false;
     socket?.close(1000);
+    if (lost && !this.stopped) this.dispatchEvent(new CustomEvent("lost"));
   }
 
   // JSON ou ArrayBuffer. Pendant une prise, ce qui ne peut pas partir tout de

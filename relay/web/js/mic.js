@@ -142,7 +142,7 @@ export class Mic {
     this.armIdle();
     return new Promise((resolve) => {
       this.ending = resolve;
-      this.node.port.postMessage("stop");
+      this.node?.port.postMessage("stop");
       setTimeout(() => {
         if (this.ending === resolve) {
           this.ending = null;
@@ -168,7 +168,11 @@ export class Mic {
     this.generation += 1;
     clearTimeout(this.idleTimer);
     this.capturing = false;
+    // Une fin de prise en attente (page masquée juste après le lâcher) se
+    // conclut avec ce qui est déjà parti : sinon l'envoi resterait suspendu.
+    const ending = this.ending;
     this.ending = null;
+    ending?.();
     if (this.stream) {
       for (const track of this.stream.getTracks()) track.stop();
     }

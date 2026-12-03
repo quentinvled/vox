@@ -9,7 +9,7 @@
 // tout de suite et le bouton répond avant même que la connexion soit établie ;
 // ce qui est dit part dès qu'elle l'est.
 
-import { Link } from "./link.js?v=1.2.0";
+import { Link } from "./link.js?v=1.3.0";
 import { Mic, micPermission } from "./mic.js";
 import {
   cachedComputer,
@@ -23,12 +23,17 @@ import {
 } from "./pairing.js";
 import { Scanner } from "./scanner.js";
 
-const VERSION = "1.2.0";
+const VERSION = "1.3.0";
 const OPTIMISTIC_MS = 3000;
 const MIC_KEY = "vox.micAllowed";
 const TAP_MS = 280;
 const SWIPE_PX = 56;
 const WORK_TIMEOUT_MS = 60000;
+// Envoi : sans progrès pendant ce temps, le réseau ne passe plus.
+const SEND_STALL_MS = 30000;
+// Au-delà de ce retard (en secondes d'audio), on montre que le réseau peine.
+const SLOW_SECONDS = 2;
+const BYTES_PER_SECOND = { mulaw: 16000, pcm16: 32000 };
 
 const $ = (selector) => document.querySelector(selector);
 const body = document.body;
@@ -91,7 +96,13 @@ const state = {
   scanner: null,
   // Dernier état connu de l'ordinateur, affiché tant que la connexion s'établit.
   optimistic: null,
-  timers: { hint: 0, work: 0, clock: 0, unpair: 0, optimistic: 0, scan: 0 },
+  timers: { hint: 0, work: 0, clock: 0, unpair: 0, optimistic: 0, scan: 0, send: 0 },
+  // Formats audio que l'ordinateur sait lire (message `caps`), et celui de la
+  // dernière prise : µ-law est deux fois plus léger que le PCM brut.
+  codecs: [],
+  codec: "pcm16",
+  // La fin de prise est partie du bouton mais pas encore du téléphone.
+  sending: false,
   installPrompt: null,
   wakeLock: null,
 };
@@ -141,6 +152,8 @@ function idleHint() {
 
 function settle() {
   if (state.capture) return;
+  // Une erreur reste lisible jusqu'à son effacement programmé (setPhase).
+  if (state.phase === "error") return;
   if (["working", "done", "review", "error"].includes(state.phase) && canTalk()) {
     if (state.phase !== "working") setHint(idleHint(), state.phase === "done");
     return;
@@ -175,6 +188,7 @@ function renderLink({ link, computer }) {
   if (link === "open") {
     endOptimism();
     rememberComputer(computer);
+    if (!computer.online) state.codecs = [];
     if (!computer.online && state.capture) {
       // L'ordinateur s'est révélé absent pendant une prise lancée d'avance.
       state.mic.cancel();
@@ -253,7 +267,8 @@ function startClock(capture) {
     if (state.capture !== capture) return clearInterval(state.timers.clock);
     const seconds = Math.floor((performance.now() - capture.startedAt) / 1000);
     const clock = `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, "0")}`;
-    setHint(capture.latched ? `Touche pour envoyer · ${clock}` : `J’écoute · ${clock}`);
+    const slow = state.link.backlog > SLOW_SECONDS * BYTES_PER_SECOND[state.codec] ? " · réseau lent" : "";
+    setHint(capture.latched ? `Touche pour envoyer · ${clock}${slow}` : `J’écoute · ${clock}${slow}`);
   }, 500);
 }
 
@@ -340,7 +355,10 @@ function allowMic() {
 
 function begin(capture) {
   capture.live = true;
-  state.link.send({ t: "start", mode: state.mode, rate: 16000 }, { queue: true });
+  state.codec = state.codecs.includes("mulaw") ? "mulaw" : "pcm16";
+  const start = { t: "start", mode: state.mode, rate: 16000 };
+  if (state.codec === "mulaw") start.codec = "mulaw";
+  state.link.send(start, { queue: true });
   state.mic.start();
   vibrate(12);
   holdScreen(true);
@@ -404,10 +422,94 @@ async function finish() {
     return;
   }
   setPhase("working", "Envoi…");
+  state.sending = true;
   vibrate(10);
-  await state.mic.stop();
+  try {
+    await state.mic.stop();
+  } catch {
+    // Le micro a lâché : on envoie quand même ce qui est déjà parti.
+  }
+  if (!state.sending) return; // Connexion perdue entre-temps (voir onLost).
   state.link.send({ t: "stop" }, { queue: true });
-  armWorkTimeout();
+  watchSending();
+}
+
+// Suit l'envoi de ce qui reste (réseau lent) : le délai d'attente de
+// l'ordinateur ne commence qu'une fois tout parti.
+function watchSending() {
+  clearInterval(state.timers.send);
+  const total = state.link.backlog;
+  const showPercent = total > 0.5 * BYTES_PER_SECOND[state.codec];
+  let last = total;
+  let progressAt = performance.now();
+  const tick = () => {
+    if (!state.sending) return stopSending();
+    const left = state.link.backlog;
+    if (left === 0) {
+      stopSending();
+      armWorkTimeout();
+      return;
+    }
+    if (left < last) {
+      last = left;
+      progressAt = performance.now();
+    } else if (performance.now() - progressAt > SEND_STALL_MS) {
+      stopSending();
+      setMode(state.baseMode);
+      setPhase("error", "L’envoi ne passe plus : vérifie le réseau", { quietAfter: 6000 });
+      vibrate([30, 60, 30]);
+      return;
+    }
+    if (showPercent && state.phase === "working") {
+      setHint(`Envoi… ${Math.min(99, Math.round((1 - left / total) * 100))} %`);
+    }
+  };
+  state.timers.send = setInterval(tick, 250);
+  tick();
+}
+
+function stopSending() {
+  state.sending = false;
+  clearInterval(state.timers.send);
+}
+
+// La connexion est tombée avec une prise en route : le relais l'a annulée sur
+// l'ordinateur. On le dit, plutôt que de laisser tourner « Envoi… ».
+function onLost() {
+  if (state.capture?.live) {
+    state.mic.cancel();
+    endCapture();
+  } else if (!state.sending) {
+    return;
+  }
+  stopSending();
+  clearTimeout(state.timers.work);
+  setMode(state.baseMode);
+  setPhase("error", "Connexion coupée : dictée perdue, recommence", { quietAfter: 6000 });
+  vibrate([30, 60, 30]);
+}
+
+// µ-law (G.711) : un octet par échantillon au lieu de deux, qualité téléphone,
+// largement suffisante pour la transcription. Décodé par Vox sur l'ordinateur.
+function encodeMulaw(buffer) {
+  const samples = new Int16Array(buffer);
+  const out = new Uint8Array(samples.length);
+  for (let i = 0; i < samples.length; i++) {
+    let sample = samples[i];
+    const sign = sample < 0 ? 0x80 : 0;
+    if (sign) sample = -sample;
+    if (sample > 32635) sample = 32635;
+    sample += 0x84;
+    let exponent = 7;
+    for (let mask = 0x4000; exponent > 0 && (sample & mask) === 0; mask >>= 1) exponent--;
+    const mantissa = (sample >> (exponent + 3)) & 0x0f;
+    out[i] = ~(sign | (exponent << 4) | mantissa) & 0xff;
+  }
+  return out.buffer;
+}
+
+function sendAudio(pcm) {
+  state.link.send(state.codec === "mulaw" ? encodeMulaw(pcm) : pcm, { queue: true });
 }
 
 function cancel() {
@@ -435,6 +537,10 @@ function armWorkTimeout() {
 // Messages de l'ordinateur
 // ---------------------------------------------------------------------
 function onMessage({ detail: message }) {
+  if (message.t === "caps") {
+    state.codecs = Array.isArray(message.codecs) ? message.codecs : [];
+    return;
+  }
   if (message.t === "state") onComputerState(message);
   else if (message.t === "notice" && !state.capture && state.phase !== "working") {
     setPhase(restingPhase(), message.message, { quietAfter: 3000 });
@@ -450,6 +556,8 @@ function onComputerState({ state: status, text, message }) {
     }
   }
   clearTimeout(state.timers.work);
+  // L'ordinateur a conclu la prise : la fin lui est parvenue.
+  if (status !== "listening") stopSending();
 
   if (status in WORKING) {
     if (text) showTranscript(text, { pending: true });
@@ -762,12 +870,13 @@ async function start() {
 
   // Rien n'est attendu avant de se connecter : nom et micro se précisent en fond.
   state.mic = new Mic({
-    onChunk: (pcm) => state.link.send(pcm, { queue: true }),
+    onChunk: sendAudio,
     onLevel: renderLevel,
   });
   state.link = new Link({ ...pairing, name: quickDeviceName() });
   state.link.addEventListener("status", ({ detail }) => renderLink(detail));
   state.link.addEventListener("message", onMessage);
+  state.link.addEventListener("lost", onLost);
   state.link.addEventListener("revoked", () => {
     state.mic.release();
     forgetPairing();
