@@ -177,3 +177,24 @@ async def test_ping_is_answered_even_while_waiting(client) -> None:
     await _json(phone)
     await phone.send_json({"t": "ping"})
     assert await _json(phone) == {"t": "pong"}
+
+
+async def test_traces_are_logged_not_forwarded(client, caplog) -> None:
+    secret, token = _token(), _token()
+    computer = await _computer(client, secret, [fingerprint(token)])
+    phone = await _phone(client, room_for_secret(secret), token)
+    await _json(phone)
+    await _json(computer)
+
+    caplog.set_level("INFO", logger="vox_relay")
+    await phone.send_json({"t": "trace", "e": "release", "at": 1, "phase": "listening", "secret": "x"})
+    await phone.send_json({"t": "start", "mode": "dictation", "codec": "mulaw"})
+    await phone.send_json({"t": "stop"})
+    assert (await _json(computer))["t"] == "start"  # la trace n'est pas transmise
+    assert (await _json(computer))["t"] == "stop"
+
+    journal = caplog.text
+    assert "page : release" in journal and "phase=listening" in journal
+    assert "secret" not in journal  # seuls les champs prévus sont écrits
+    assert "début de prise (mulaw)" in journal
+    assert "stop reçu après" in journal

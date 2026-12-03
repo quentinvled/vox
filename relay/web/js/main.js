@@ -9,7 +9,7 @@
 // tout de suite et le bouton répond avant même que la connexion soit établie ;
 // ce qui est dit part dès qu'elle l'est.
 
-import { Link } from "./link.js?v=1.3.0";
+import { Link } from "./link.js?v=1.3.1";
 import { Mic, micPermission } from "./mic.js";
 import {
   cachedComputer,
@@ -23,7 +23,7 @@ import {
 } from "./pairing.js";
 import { Scanner } from "./scanner.js";
 
-const VERSION = "1.3.0";
+const VERSION = "1.3.1";
 const OPTIMISTIC_MS = 3000;
 const MIC_KEY = "vox.micAllowed";
 const TAP_MS = 280;
@@ -103,9 +103,30 @@ const state = {
   codec: "pcm16",
   // La fin de prise est partie du bouton mais pas encore du téléphone.
   sending: false,
+  lastStatus: "",
   installPrompt: null,
   wakeLock: null,
 };
+
+// ---------------------------------------------------------------------
+// Journal de diagnostic : les étapes d'une prise, avec l'heure du téléphone,
+// journalisées par le relais (jamais le son ni le texte). Ce qui ne peut pas
+// partir tout de suite attend la prochaine connexion.
+// ---------------------------------------------------------------------
+const pendingTraces = [];
+
+function trace(e, extra = {}) {
+  const link = state.link;
+  const payload = { t: "trace", e, at: Date.now(), phase: state.phase, link: link?.debugState, ...extra };
+  if (link && pendingTraces.length === 0 && link.sendTrace(payload)) return;
+  pendingTraces.push(payload);
+  if (pendingTraces.length > 40) pendingTraces.shift();
+  flushTraces();
+}
+
+function flushTraces() {
+  while (pendingTraces.length && state.link?.sendTrace(pendingTraces[0])) pendingTraces.shift();
+}
 
 // ---------------------------------------------------------------------
 // Affichage
@@ -184,6 +205,10 @@ function showTranscript(text, { pending = false } = {}) {
 
 function renderLink({ link, computer }) {
   const status = link;
+  if (status !== state.lastStatus) {
+    state.lastStatus = status;
+    trace("link");
+  }
   if (link === "offline" || link === "unreachable") endOptimism();
   if (link === "open") {
     endOptimism();
@@ -312,6 +337,7 @@ function onPointerDown(event) {
     live: false,
   };
   state.capture = capture;
+  trace("press", { codec: state.codecs.join("+") || "aucun" });
   ui.talk.setPointerCapture?.(event.pointerId);
   setMode(state.baseMode);
   body.dataset.holding = "true";
@@ -359,6 +385,7 @@ function begin(capture) {
   const start = { t: "start", mode: state.mode, rate: 16000 };
   if (state.codec === "mulaw") start.codec = "mulaw";
   state.link.send(start, { queue: true });
+  trace("begin", { codec: state.codec });
   state.mic.start();
   vibrate(12);
   holdScreen(true);
@@ -384,6 +411,7 @@ function onPointerUp(event) {
   if (!capture || event.pointerId !== capture.pointerId || capture.released) return;
   capture.released = true;
   body.dataset.holding = "false";
+  trace("release", { held: Math.round(performance.now() - capture.startedAt) });
   if (performance.now() - capture.startedAt < TAP_MS) {
     capture.latched = true;
     ui.cancel.hidden = false;
@@ -424,6 +452,7 @@ async function finish() {
   setPhase("working", "Envoi…");
   state.sending = true;
   vibrate(10);
+  const stopping = performance.now();
   try {
     await state.mic.stop();
   } catch {
@@ -431,6 +460,7 @@ async function finish() {
   }
   if (!state.sending) return; // Connexion perdue entre-temps (voir onLost).
   state.link.send({ t: "stop" }, { queue: true });
+  trace("stop", { waited: Math.round(performance.now() - stopping), backlog: state.link.backlog });
   watchSending();
 }
 
@@ -442,11 +472,13 @@ function watchSending() {
   const showPercent = total > 0.5 * BYTES_PER_SECOND[state.codec];
   let last = total;
   let progressAt = performance.now();
+  const began = progressAt;
   const tick = () => {
     if (!state.sending) return stopSending();
     const left = state.link.backlog;
     if (left === 0) {
       stopSending();
+      trace("sent", { waited: Math.round(performance.now() - began), backlog: total });
       armWorkTimeout();
       return;
     }
@@ -455,6 +487,7 @@ function watchSending() {
       progressAt = performance.now();
     } else if (performance.now() - progressAt > SEND_STALL_MS) {
       stopSending();
+      trace("stall", { backlog: left });
       setMode(state.baseMode);
       setPhase("error", "L’envoi ne passe plus : vérifie le réseau", { quietAfter: 6000 });
       vibrate([30, 60, 30]);
@@ -484,6 +517,7 @@ function onLost() {
   }
   stopSending();
   clearTimeout(state.timers.work);
+  trace("lost");
   setMode(state.baseMode);
   setPhase("error", "Connexion coupée : dictée perdue, recommence", { quietAfter: 6000 });
   vibrate([30, 60, 30]);
@@ -528,6 +562,7 @@ function armWorkTimeout() {
   clearTimeout(state.timers.work);
   state.timers.work = setTimeout(() => {
     if (state.phase === "working") {
+      trace("timeout");
       setPhase("error", "Pas de réponse de l’ordinateur", { quietAfter: 5000 });
     }
   }, WORK_TIMEOUT_MS);
@@ -548,6 +583,7 @@ function onMessage({ detail: message }) {
 }
 
 function onComputerState({ state: status, text, message }) {
+  trace("state", { state: status });
   // L'ordinateur a pu conclure seul (durée maximale atteinte) : on suit.
   if (status in WORKING || status === "busy") {
     if (state.capture?.live) {
@@ -827,6 +863,7 @@ function wire() {
   ui.sheetInstall.addEventListener("click", onSheetInstall);
 
   document.addEventListener("visibilitychange", () => {
+    trace(document.hidden ? "hidden" : "visible", { backlog: state.link?.backlog ?? 0 });
     if (document.hidden) {
       if (state.capture) cancel();
       state.mic.release();
@@ -874,7 +911,10 @@ async function start() {
     onLevel: renderLevel,
   });
   state.link = new Link({ ...pairing, name: quickDeviceName() });
-  state.link.addEventListener("status", ({ detail }) => renderLink(detail));
+  state.link.addEventListener("status", ({ detail }) => {
+    renderLink(detail);
+    if (detail.link === "open") flushTraces();
+  });
   state.link.addEventListener("message", onMessage);
   state.link.addEventListener("lost", onLost);
   state.link.addEventListener("revoked", () => {
@@ -883,6 +923,7 @@ async function start() {
     showWelcome("Ce téléphone n’est plus relié.");
   });
   state.link.connect();
+  trace("boot", { version: VERSION });
 
   wire();
   setupInstall();

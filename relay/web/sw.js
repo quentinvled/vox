@@ -7,12 +7,12 @@
 // À chaque modification de web/ : augmenter CACHE (et VERSION dans main.js).
 // Le canal /ws et /healthz ne passent jamais par le cache.
 
-const CACHE = "vox-1.3.0";
+const CACHE = "vox-1.3.1";
 const SHELL = [
   "/",
   "/app.css",
-  "/js/main.js?v=1.3.0",
-  "/js/link.js?v=1.3.0",
+  "/js/main.js?v=1.3.1",
+  "/js/link.js?v=1.3.1",
   "/js/mic.js",
   "/js/pairing.js",
   "/js/capture-worklet.js",

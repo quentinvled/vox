@@ -15,6 +15,7 @@ import contextlib
 import json
 import logging
 import os
+import time
 from pathlib import Path
 from typing import Any
 
@@ -48,7 +49,30 @@ CLOSE_REPLACED = 4009
 CLOSE_RELAY_FULL = 4013
 
 # Types que le relais traite lui-même et ne transmet jamais.
-_RESERVED = {"auth", "allow", "ready", "computer", "phone", "ping", "pong"}
+_RESERVED = {"auth", "allow", "ready", "computer", "phone", "ping", "pong", "trace"}
+
+# Journal de diagnostic d'une prise : heures, tailles et décisions du relais,
+# jamais le son ni le texte. `trace` vient de la page du téléphone (étapes vues
+# de son côté, avec son heure : l'écart révèle un envoi resté coincé).
+TRACE_FIELDS = ("phase", "link", "backlog", "codec", "held", "waited", "state", "version")
+
+
+def _now_ms() -> int:
+    return int(time.time() * 1000)
+
+
+class _Take:
+    """Compteurs d'une connexion de téléphone, pour le journal."""
+
+    def __init__(self) -> None:
+        self.opened = time.monotonic()
+        self.started = 0.0
+        self.audio = 0
+        self.dropped = 0
+        self.last_audio = 0.0
+
+    def since(self, moment: float) -> str:
+        return f"{time.monotonic() - moment:.1f}s" if moment else "-"
 
 REGISTRY = web.AppKey("registry", Registry)
 WEB_ROOT = web.AppKey("web_root", Path)
@@ -156,7 +180,9 @@ async def _serve_computer(ws: web.WebSocketResponse, registry: Registry, hello: 
 # ----------------------------------------------------------------------
 # Téléphone
 # ----------------------------------------------------------------------
-async def _serve_phone(ws: web.WebSocketResponse, registry: Registry, hello: dict) -> None:
+async def _serve_phone(
+    ws: web.WebSocketResponse, registry: Registry, hello: dict, agent: str = ""
+) -> None:
     room_id, token = hello.get("room"), hello.get("token")
     if not valid_room(room_id) or not valid_token(token):
         await ws.close(code=CLOSE_BAD_AUTH, message=b"bad pairing")
@@ -177,6 +203,15 @@ async def _serve_phone(ws: web.WebSocketResponse, registry: Registry, hello: dic
         return
     me.authorized = room.computer is not None
     room.phones.append(me)
+    take = _Take()
+    tag = f"tél {me.fingerprint[:6]} salon {room.id[:6]}…"
+    log.info(
+        "%s connecté (%s, %s, ordinateur %s)",
+        tag,
+        me.name,
+        _browser(agent),
+        "présent" if room.computer else "absent",
+    )
 
     await _send(me, {"t": "ready", "id": me.fingerprint, "computer": _computer_state(room)})
     if me.authorized:
@@ -189,11 +224,24 @@ async def _serve_phone(ws: web.WebSocketResponse, registry: Registry, hello: dic
                 # est-elle encore vivante ? Répondue même en attente.
                 await _send(me, {"t": "pong"})
                 continue
+            if message.type == WSMsgType.TEXT:
+                trace = _parse(message.data)
+                if trace is not None and trace.get("t") == "trace":
+                    _log_trace(tag, trace)
+                    continue
             if not me.authorized or room.computer is None:
+                if message.type == WSMsgType.BINARY:
+                    take.dropped += len(message.data)
+                else:
+                    log.info("%s message ignoré (ordinateur absent ou non autorisé)", tag)
                 continue  # En attente de l'ordinateur : rien n'est relayé.
             if message.type == WSMsgType.BINARY:
                 if room.speaker is me:
+                    take.audio += len(message.data)
+                    take.last_audio = time.monotonic()
                     await _send_bytes(room.computer, message.data)
+                else:
+                    take.dropped += len(message.data)
                 continue
             if message.type != WSMsgType.TEXT:
                 continue
@@ -203,13 +251,39 @@ async def _serve_phone(ws: web.WebSocketResponse, registry: Registry, hello: dic
             kind = payload["t"]
             if kind == "start":
                 room.speaker = me
+                take.started = time.monotonic()
+                take.audio = take.dropped = 0
+                log.info("%s début de prise (%s)", tag, payload.get("codec", "pcm16"))
             elif kind in {"stop", "cancel"} and room.speaker is not me:
+                log.info(
+                    "%s %s IGNORÉ : ce téléphone n'est pas celui qui parle (%s)",
+                    tag,
+                    kind,
+                    "personne" if room.speaker is None else "autre connexion",
+                )
                 continue  # Seul le téléphone qui parle peut conclure.
+            elif kind in {"stop", "cancel"}:
+                log.info(
+                    "%s %s reçu après %s, audio %d o (dernier paquet il y a %s), audio ignoré %d o",
+                    tag,
+                    kind,
+                    take.since(take.started),
+                    take.audio,
+                    take.since(take.last_audio),
+                    take.dropped,
+                )
             payload["from"] = me.fingerprint
             await _send(room.computer, payload)
             if kind in {"stop", "cancel"}:
                 room.speaker = None
     finally:
+        log.info(
+            "%s déconnecté après %s (code %s%s)",
+            tag,
+            take.since(take.opened),
+            ws.close_code,
+            ", prise en cours annulée" if room.speaker is me else "",
+        )
         if me in room.phones:
             room.phones.remove(me)
         if room.speaker is me:
@@ -218,6 +292,34 @@ async def _serve_phone(ws: web.WebSocketResponse, registry: Registry, hello: dic
         if me.authorized:
             await _send(room.computer, {"t": "phone", "online": False, **_phone_info(me)})
         registry.release(room)
+
+
+def _log_trace(tag: str, trace: dict) -> None:
+    event = str(trace.get("e", "?"))[:24]
+    at = trace.get("at")
+    delay = f"{_now_ms() - at} ms" if isinstance(at, int) else "?"
+    details = " ".join(
+        f"{key}={str(trace[key])[:24]}" for key in TRACE_FIELDS if key in trace
+    )
+    log.info("%s page : %s (arrivé %s après) %s", tag, event, delay, details)
+
+
+def _browser(agent: str) -> str:
+    """Famille de navigateur seulement (pas l'en-tête complet)."""
+    for needle, label in (
+        ("CriOS", "Chrome iOS"),
+        ("FxiOS", "Firefox iOS"),
+        ("EdgiOS", "Edge iOS"),
+        ("iPhone", "Safari iPhone"),
+        ("iPad", "Safari iPad"),
+        ("SamsungBrowser", "Samsung Internet"),
+        ("Firefox", "Firefox"),
+        ("EdgA", "Edge Android"),
+        ("Android", "Chrome Android"),
+    ):
+        if needle in agent:
+            return label
+    return "navigateur inconnu"
 
 
 # ----------------------------------------------------------------------
@@ -256,7 +358,7 @@ async def websocket(request: web.Request) -> web.WebSocketResponse:
     if role == "computer":
         await _serve_computer(ws, registry, hello)
     elif role == "phone":
-        await _serve_phone(ws, registry, hello)
+        await _serve_phone(ws, registry, hello, request.headers.get("User-Agent", ""))
     else:
         await ws.close(code=CLOSE_BAD_AUTH, message=b"unknown role")
     if not ws.closed:

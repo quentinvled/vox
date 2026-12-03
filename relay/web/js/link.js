@@ -35,6 +35,20 @@ export class Link extends EventTarget {
     return this.ready && this.computer.online;
   }
 
+  // Résumé pour le journal de diagnostic : r = authentifié, o = ordinateur
+  // en ligne, puis l'état du canal (0 ouverture, 1 ouvert, 2-3 fermeture).
+  get debugState() {
+    const socket = this.socket;
+    return `${this.ready ? "r" : "-"}${this.online ? "o" : "-"}${socket ? socket.readyState : "x"}`;
+  }
+
+  // Trace de diagnostic : directe, hors file d'attente (le relais la journalise).
+  sendTrace(payload) {
+    if (!this.ready || this.socket?.readyState !== WebSocket.OPEN) return false;
+    this.socket.send(JSON.stringify(payload));
+    return true;
+  }
+
   // Octets pas encore partis : file d'attente, plus ce que le navigateur n'a
   // pas encore envoyé sur le réseau (connexion lente).
   get backlog() {
