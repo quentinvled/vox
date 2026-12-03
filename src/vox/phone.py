@@ -8,9 +8,11 @@ la liste des empreintes des telephones autorises (`Settings.phones`). Le code
 QR d'appairage contient l'identifiant du salon et un jeton propre au
 telephone ; seule l'empreinte de ce jeton est conservee ici.
 
-L'audio arrive en 16 kHz mono, en µ-law (annonce par `caps`) ou en PCM
-16 bits pour les anciennes pages, dans `recorder` (un `StreamRecorder`) : le pipeline le traite comme une dictee au micro, et le
-texte s'insere dans la fenetre active de l'ordinateur.
+L'audio arrive dans `recorder` (un `StreamRecorder`) au format choisi par la
+page parmi ceux annonces par `caps` : Opus (webm) ou AAC (mp4), decodes a
+l'arret ; µ-law ou PCM 16 bits (16 kHz mono) pour les anciennes pages. Le
+pipeline le traite comme une dictee au micro, et le texte s'insere dans la
+fenetre active de l'ordinateur.
 
 Protocole complet : relay/README.md.
 """
@@ -46,7 +48,7 @@ RETRY_DELAYS = (1, 2, 4, 8, 15, 30)  # secondes
 REPLACED_RETRY = 60
 WATCHDOG_MS = 15000
 SILENCE_LIMIT = 50.0  # sans nouvelles du relais au-dela : connexion morte
-AUDIO_CODECS = ("mulaw", "pcm16")  # du plus leger au plus lourd
+AUDIO_CODECS = ("webm", "mp4", "mulaw", "pcm16")  # du plus leger au plus lourd
 
 
 # ----------------------------------------------------------------------
@@ -370,9 +372,14 @@ class PhoneLink(QObject):
             )
         elif kind == "start":
             self._speaker = sender
-            self.recorder.incoming_codec = "mulaw" if message.get("codec") == "mulaw" else "pcm16"
+            codec = message.get("codec")
+            self.recorder.incoming_codec = codec if codec in AUDIO_CODECS else "pcm16"
             mode = "instruction" if message.get("mode") == "instruction" else "dictation"
             self.capture_started.emit(mode)
+        elif kind == "level" and sender == self._speaker:
+            value = message.get("v")
+            if isinstance(value, (int, float)):
+                self.recorder.set_level(value)
         elif kind == "mode" and sender == self._speaker:
             self.mode_requested.emit("instruction" if message.get("mode") == "instruction" else "dictation")
         elif kind == "stop" and sender == self._speaker:

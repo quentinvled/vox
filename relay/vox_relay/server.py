@@ -42,7 +42,7 @@ HEARTBEAT = 25.0  # Cloudflare coupe une connexion muette au bout de 100 s.
 # Accusé de réception de l'audio (`ack`) : le téléphone ne peut pas savoir
 # autrement ce qui est vraiment arrivé (Chrome annonce « parti » dès que les
 # données quittent la page, même si le réseau les retient ensuite).
-ACK_EVERY = 8000  # octets, une demi-seconde d'audio µ-law
+ACK_EVERY = 4000  # octets : 1,3 s d’Opus, un quart de seconde de µ-law
 MAX_MESSAGE = 256 * 1024
 
 # Codes de fermeture (plage 4000-4999 réservée aux applications).

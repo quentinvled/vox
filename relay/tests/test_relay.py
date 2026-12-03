@@ -213,7 +213,8 @@ async def test_audio_is_acknowledged_as_it_arrives(client) -> None:
     await phone.send_json({"t": "start", "mode": "dictation", "codec": "mulaw"})
     for _ in range(10):
         await phone.send_bytes(bytes(1280))
-    assert await _json(phone) == {"t": "ack", "bytes": 8960}
+    assert await _json(phone) == {"t": "ack", "bytes": 5120}
+    assert await _json(phone) == {"t": "ack", "bytes": 10240}
 
 
 async def test_same_phone_takes_its_capture_over_on_a_new_connection(client) -> None:

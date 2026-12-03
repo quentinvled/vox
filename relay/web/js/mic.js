@@ -5,6 +5,18 @@
 
 const IDLE_RELEASE_MS = 3 * 60 * 1000;
 
+// Formats compressés (MediaRecorder) : nom annoncé à l'ordinateur → type MIME.
+// Opus en webm (Chrome, Firefox, Safari récent), AAC en mp4 (Safari).
+export const ENCODED = {
+  webm: { mime: "audio/webm;codecs=opus", bits: 24000 },
+  mp4: { mime: "audio/mp4", bits: 32000 },
+};
+
+export function encodedSupported(name) {
+  const format = ENCODED[name];
+  return Boolean(format && window.MediaRecorder?.isTypeSupported?.(format.mime));
+}
+
 export class MicError extends Error {
   constructor(kind, message) {
     super(message);
@@ -13,9 +25,11 @@ export class MicError extends Error {
 }
 
 export class Mic {
-  constructor({ onChunk, onLevel }) {
+  constructor({ onChunk, onLevel, onEncoded }) {
     this.onChunk = onChunk;
     this.onLevel = onLevel;
+    this.onEncoded = onEncoded;
+    this.media = null;
     this.context = null;
     this.stream = null;
     this.node = null;
@@ -129,17 +143,57 @@ export class Mic {
     this.node = node;
   }
 
-  start() {
+  // `encoded` : nom d'un format compressé (voir ENCODED), sinon PCM. Le flux
+  // PCM continue de tourner pour le niveau sonore.
+  start(encoded = "") {
     clearTimeout(this.idleTimer);
     this.capturing = true;
     this.node.port.postMessage("start");
+    this.media = null;
+    if (encoded) this.media = this.record(ENCODED[encoded]);
+  }
+
+  // MediaRecorder découpé en morceaux de 250 ms, transmis dans l'ordre.
+  record({ mime, bits }) {
+    const recorder = new MediaRecorder(this.stream, { mimeType: mime, audioBitsPerSecond: bits });
+    const media = { recorder, chain: Promise.resolve(), discard: false, done: null };
+    media.done = new Promise((resolve) => {
+      recorder.addEventListener("stop", () => media.chain.then(resolve, resolve));
+      recorder.addEventListener("error", () => media.chain.then(resolve, resolve));
+    });
+    recorder.addEventListener("dataavailable", ({ data }) => {
+      if (!data || data.size === 0) return;
+      media.chain = media.chain
+        .then(() => data.arrayBuffer())
+        .then((buffer) => {
+          if (!media.discard) this.onEncoded(buffer);
+        });
+    });
+    recorder.start(250);
+    return media;
+  }
+
+  stopMedia(discard) {
+    const media = this.media;
+    this.media = null;
+    if (!media) return Promise.resolve();
+    media.discard = discard;
+    if (media.recorder.state !== "inactive") media.recorder.stop();
+    // Sans nouvelles du navigateur, on n'attend pas indéfiniment.
+    return Promise.race([media.done, new Promise((resolve) => setTimeout(resolve, 1500))]);
   }
 
   // Résout quand le dernier paquet est parti.
-  stop() {
-    if (!this.capturing) return Promise.resolve();
+  async stop() {
+    if (!this.capturing) return;
     this.capturing = false;
     this.armIdle();
+    const media = this.stopMedia(false);
+    await this.stopPcm();
+    await media;
+  }
+
+  stopPcm() {
     return new Promise((resolve) => {
       this.ending = resolve;
       this.node?.port.postMessage("stop");
@@ -155,6 +209,7 @@ export class Mic {
   cancel() {
     if (!this.capturing) return;
     this.capturing = false;
+    this.stopMedia(true);
     this.node?.port.postMessage("cancel");
     this.armIdle();
   }
@@ -173,6 +228,8 @@ export class Mic {
     const ending = this.ending;
     this.ending = null;
     ending?.();
+    // La fin d'un enregistrement compressé arrive encore (événement « stop »).
+    this.stopMedia(false);
     if (this.stream) {
       for (const track of this.stream.getTracks()) track.stop();
     }

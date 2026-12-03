@@ -438,6 +438,44 @@ def plan_chunks(
     return chunks
 
 
+def decode_bytes(data: bytes, suffix: str, samplerate: int = 16000) -> np.ndarray:
+    """Decode un enregistrement compresse en memoire (webm/opus, mp4/aac...).
+
+    Renvoie des echantillons int16 mono a `samplerate`. Sert a la dictee du
+    telephone, qui envoie un format leger (voir phone.py).
+    """
+    import tempfile
+
+    with tempfile.TemporaryDirectory(prefix="vox-phone-") as folder:
+        source = Path(folder) / f"prise{suffix}"
+        source.write_bytes(data)
+        result = _run(
+            [
+                ffmpeg_path(),
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-i",
+                str(source),
+                "-ac",
+                "1",
+                "-ar",
+                str(samplerate),
+                "-f",
+                "s16le",
+                "-",
+            ],
+            timeout=120,
+            binary=True,
+        )
+    raw = result.stdout or b""
+    if not raw:
+        detail = (result.stderr or b"").decode("utf-8", "replace").strip()[-200:]
+        raise AudioError(f"Audio du telephone illisible : {detail or 'vide'}")
+    raw = raw[: len(raw) - (len(raw) % 2)]
+    return np.frombuffer(raw, dtype="<i2").copy()
+
+
 def extract(
     path: Path | str,
     start: float,
@@ -487,6 +525,7 @@ __all__ = [
     "AudioInfo",
     "Chunk",
     "channel_correlation",
+    "decode_bytes",
     "detect_silences",
     "extract",
     "ffmpeg_path",

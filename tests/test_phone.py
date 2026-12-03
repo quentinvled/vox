@@ -135,6 +135,52 @@ def test_stream_recorder_decodes_mulaw() -> None:
     assert recorder.seconds == pytest.approx(0.5)
 
 
+def _encoded(pcm: bytes, suffix: str) -> bytes:
+    """Encode du PCM 16 kHz comme la page du telephone (Opus en webm, AAC en mp4)."""
+    import subprocess
+    import tempfile
+
+    from vox import audiofiles
+
+    codec = {".webm": ["-c:a", "libopus", "-b:a", "24k"], ".mp4": ["-c:a", "aac", "-b:a", "32k"]}[suffix]
+    with tempfile.TemporaryDirectory() as folder:
+        target = Path(folder) / f"prise{suffix}"
+        subprocess.run(
+            [audiofiles.ffmpeg_path(), "-loglevel", "error", "-f", "s16le", "-ar", "16000", "-ac", "1",
+             "-i", "-", *codec, str(target)],
+            input=pcm,
+            check=True,
+        )
+        return target.read_bytes()
+
+
+@pytest.mark.parametrize("codec", ["webm", "mp4"])
+def test_stream_recorder_decodes_compressed_audio(codec) -> None:
+    data = _encoded(_pcm(2.0), "." + codec)
+    assert len(data) < 16000  # bien plus leger que 2 s de µ-law (32 000 octets)
+    recorder = StreamRecorder(max_seconds=10)
+    recorder.incoming_codec = codec
+    recorder.start()
+    for start in range(0, len(data), 700):  # morceaux de MediaRecorder
+        recorder.feed(data[start : start + 700])
+    recorder.set_level(0.4)
+    assert recorder.level == pytest.approx(0.4)
+    with wave.open(io.BytesIO(recorder.stop())) as handle:
+        assert handle.getframerate() == 16000
+        assert abs(handle.getnframes() - 32000) < 1600
+    assert recorder.has_speech
+    assert recorder.seconds == pytest.approx(2.0, abs=0.1)
+
+
+def test_unreadable_compressed_audio_gives_nothing() -> None:
+    recorder = StreamRecorder()
+    recorder.incoming_codec = "webm"
+    recorder.start()
+    recorder.feed(b"pas un fichier audio")
+    assert recorder.stop() == b""
+    assert not recorder.has_speech
+
+
 def test_silence_is_not_speech() -> None:
     recorder = StreamRecorder()
     recorder.start()
@@ -194,10 +240,19 @@ def test_capture_flow(link) -> None:
 
 def test_phone_learns_codecs_and_chooses_one(link) -> None:
     _message(link, t="phone", id="a" * 32, name="iPhone", online=True)
-    assert {"t": "caps", "codecs": ["mulaw", "pcm16"], "to": "a" * 32} in link.sent
+    assert {"t": "caps", "codecs": ["webm", "mp4", "mulaw", "pcm16"], "to": "a" * 32} in link.sent
 
     _message(link, t="start", mode="dictation", codec="mulaw", **{"from": "a" * 32})
     assert link.recorder.incoming_codec == "mulaw"
+    _message(link, t="stop", **{"from": "a" * 32})
+    _message(link, t="start", mode="dictation", codec="webm", **{"from": "a" * 32})
+    assert link.recorder.incoming_codec == "webm"
+    link.recorder.start()
+    _message(link, t="level", v=0.3, **{"from": "a" * 32})
+    assert link.recorder.level == pytest.approx(0.3)
+    _message(link, t="stop", **{"from": "a" * 32})
+    _message(link, t="start", mode="dictation", codec="flac", **{"from": "a" * 32})
+    assert link.recorder.incoming_codec == "pcm16"  # format inconnu : PCM brut
     _message(link, t="stop", **{"from": "a" * 32})
     # Une ancienne page n'annonce rien : PCM brut.
     _message(link, t="start", mode="dictation", **{"from": "a" * 32})

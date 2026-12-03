@@ -4,12 +4,15 @@ from __future__ import annotations
 
 import contextlib
 import io
+import logging
 import time
 import wave
 from pathlib import Path
 
 import numpy as np
 import sounddevice as sd
+
+log = logging.getLogger(__name__)
 
 
 class RecorderError(RuntimeError):
@@ -252,12 +255,17 @@ class Recorder:
         return self._samples_written / float(self.samplerate)
 
 
+# Formats compresses envoyes par la page du telephone (MediaRecorder).
+COMPRESSED_SUFFIX = {"webm": ".webm", "mp4": ".mp4"}
+
+
 class StreamRecorder:
     """Enregistrement recu par le reseau (dictee depuis le telephone).
 
     Meme interface que `Recorder` pour le pipeline (`start`, `stop`, `cancel`,
-    `level`, `has_speech`, `hit_max`…), mais les echantillons arrivent par
-    `feed()` : du PCM 16 bits mono, deja a 16 kHz.
+    `level`, `has_speech`, `hit_max`…), mais l'audio arrive par `feed()` :
+    du PCM 16 bits ou du µ-law (16 kHz mono, decode au fil de l'eau), ou un
+    enregistrement compresse (webm/opus, mp4) decode a l'arret par ffmpeg.
     """
 
     def __init__(self, samplerate: int = 16000, max_seconds: int = 120) -> None:
@@ -271,10 +279,12 @@ class StreamRecorder:
         self._max_peak = 0.0
         self._hit_max = False
         self._odd = b""
-        # « pcm16 » (brut) ou « mulaw » (G.711, deux fois plus leger) :
+        # « pcm16 » (brut), « mulaw » (G.711, deux fois plus leger), « webm »
+        # (Opus) ou « mp4 » (AAC) : cinq a dix fois plus leger que le µ-law.
         # `incoming_codec` vaut pour la prochaine prise, `codec` pour la prise en cours.
         self.incoming_codec = "pcm16"
         self.codec = "pcm16"
+        self._decoded_seconds = 0.0
 
     @property
     def level(self) -> float:
@@ -293,8 +303,19 @@ class StreamRecorder:
         return self._hit_max
 
     @property
+    def compressed(self) -> bool:
+        return self.codec in COMPRESSED_SUFFIX
+
+    @property
     def seconds(self) -> float:
+        if self.compressed:
+            return self._decoded_seconds or self.elapsed()
         return self._size / (2.0 * self.samplerate)
+
+    def set_level(self, value: float) -> None:
+        """Niveau envoye par le telephone (formats compresses, sans PCM ici)."""
+        if self._active:
+            self._level = min(1.0, max(0.0, float(value)))
 
     def elapsed(self) -> float:
         return time.monotonic() - self._started_at if self._active else 0.0
@@ -302,6 +323,7 @@ class StreamRecorder:
     def start(self) -> None:
         # Format annonce par le telephone dans son message `start` (phone.py).
         self.codec = self.incoming_codec
+        self._decoded_seconds = 0.0
         self._chunks = []
         self._size = 0
         self._odd = b""
@@ -314,6 +336,14 @@ class StreamRecorder:
     def feed(self, data: bytes) -> None:
         """Ajoute un paquet recu. Ignore tout ce qui arrive hors d'une prise."""
         if not self._active or not data:
+            return
+        if self.compressed:
+            # Morceaux d'un meme fichier : recolles puis decodes a l'arret.
+            if self.elapsed() >= self.max_seconds:
+                self._hit_max = True
+                return
+            self._chunks.append(bytes(data))
+            self._size += len(data)
             return
         if self.codec == "mulaw":
             data = decode_mulaw(bytes(data))
@@ -340,8 +370,26 @@ class StreamRecorder:
         chunks, self._chunks = self._chunks, []
         if not chunks:
             return b""
-        samples = np.frombuffer(b"".join(chunks), dtype=np.int16)
+        if self.compressed:
+            samples = self._decode(b"".join(chunks))
+            if samples.size == 0:
+                return b""
+        else:
+            samples = np.frombuffer(b"".join(chunks), dtype=np.int16)
         return _encode_wav(samples, self.samplerate)
+
+    def _decode(self, data: bytes) -> np.ndarray:
+        from . import audiofiles
+
+        try:
+            samples = audiofiles.decode_bytes(data, COMPRESSED_SUFFIX[self.codec], self.samplerate)
+        except audiofiles.AudioError as exc:
+            log.warning("Dictee du telephone : %s", exc)
+            return np.zeros(0, dtype=np.int16)
+        self._decoded_seconds = samples.size / self.samplerate
+        if samples.size:
+            self._max_peak = float(np.max(np.abs(samples.astype(np.float32)))) / 32768.0
+        return samples
 
     def cancel(self) -> None:
         self._active = False

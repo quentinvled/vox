@@ -9,8 +9,8 @@
 // tout de suite et le bouton répond avant même que la connexion soit établie ;
 // ce qui est dit part dès qu'elle l'est.
 
-import { Link } from "./link.js?v=1.4.0";
-import { Mic, micPermission } from "./mic.js";
+import { Link } from "./link.js?v=1.5.0";
+import { Mic, encodedSupported, micPermission } from "./mic.js?v=1.5.0";
 import {
   cachedComputer,
   forgetPairing,
@@ -23,7 +23,7 @@ import {
 } from "./pairing.js";
 import { Scanner } from "./scanner.js";
 
-const VERSION = "1.4.0";
+const VERSION = "1.5.0";
 const OPTIMISTIC_MS = 3000;
 const MIC_KEY = "vox.micAllowed";
 const TAP_MS = 280;
@@ -33,7 +33,11 @@ const WORK_TIMEOUT_MS = 60000;
 const SEND_STALL_MS = 30000;
 // Au-delà de ce retard (en secondes d'audio), on montre que le réseau peine.
 const SLOW_SECONDS = 2;
-const BYTES_PER_SECOND = { mulaw: 16000, pcm16: 32000 };
+// Débit de chaque format : Opus (webm) et AAC (mp4) sont 4 à 5 fois plus
+// légers que le µ-law, qui l'est deux fois plus que le PCM brut.
+const BYTES_PER_SECOND = { webm: 3000, mp4: 4000, mulaw: 16000, pcm16: 32000 };
+const COMPRESSED = new Set(["webm", "mp4"]);
+const LEVEL_EVERY_MS = 200;
 // Le relais accuse réception de l'audio (`ack`). Sans accusé pendant ce temps
 // alors qu'il reste à envoyer, la connexion est figée : la prise entière est
 // renvoyée sur une connexion neuve (elle est gardée sur le téléphone).
@@ -396,7 +400,7 @@ function allowMic() {
 
 function begin(capture) {
   capture.live = true;
-  state.codec = state.codecs.includes("mulaw") ? "mulaw" : "pcm16";
+  state.codec = pickCodec();
   state.take = {
     codec: state.codec,
     mode: state.mode,
@@ -409,10 +413,22 @@ function begin(capture) {
     attempts: 0,
   };
   const start = { t: "start", mode: state.mode, rate: 16000 };
-  if (state.codec === "mulaw") start.codec = "mulaw";
+  if (state.codec !== "pcm16") start.codec = state.codec;
   state.link.send(start, { queue: true });
   trace("begin", { codec: state.codec });
-  state.mic.start();
+  try {
+    state.mic.start(COMPRESSED.has(state.codec) ? state.codec : "");
+  } catch {
+    // Enregistreur compressé refusé par le navigateur : µ-law à la place.
+    state.codec = state.codecs.includes("mulaw") ? "mulaw" : "pcm16";
+    state.take.codec = state.codec;
+    state.link.send({ t: "cancel" }, { queue: true });
+    const retry = { t: "start", mode: state.mode, rate: 16000 };
+    if (state.codec !== "pcm16") retry.codec = state.codec;
+    state.link.send(retry, { queue: true });
+    trace("begin", { codec: state.codec });
+    state.mic.start();
+  }
   vibrate(12);
   holdScreen(true);
   setPhase("listening", capture.latched ? "Touche pour envoyer" : "J’écoute…");
@@ -581,7 +597,7 @@ function resend(reason) {
   state.sending = true;
   state.link.restart();
   const start = { t: "start", mode: take.mode, rate: 16000, retry: take.attempts };
-  if (take.codec === "mulaw") start.codec = "mulaw";
+  if (take.codec !== "pcm16") start.codec = take.codec;
   state.link.send(start, { queue: true });
   for (const chunk of take.chunks) state.link.send(chunk, { queue: true });
   state.link.send({ t: "stop" }, { queue: true });
@@ -650,8 +666,32 @@ function encodeMulaw(buffer) {
   return out.buffer;
 }
 
+// Le format le plus léger que l'ordinateur sait lire et le navigateur produire.
+function pickCodec() {
+  for (const codec of ["webm", "mp4"]) {
+    if (state.codecs.includes(codec) && encodedSupported(codec)) return codec;
+  }
+  return state.codecs.includes("mulaw") ? "mulaw" : "pcm16";
+}
+
 function sendAudio(pcm) {
-  const data = state.codec === "mulaw" ? encodeMulaw(pcm) : pcm;
+  if (COMPRESSED.has(state.take?.codec)) return; // Le PCM ne sert qu'au niveau sonore.
+  keepAudio(state.codec === "mulaw" ? encodeMulaw(pcm) : pcm);
+}
+
+// Niveau sonore : affiché ici, et transmis à l'ordinateur quand il ne reçoit
+// pas de PCM (format compressé) pour que sa pilule bouge aussi.
+function onLevel(level) {
+  renderLevel(level);
+  const take = state.take;
+  if (!state.capture?.live || !take || take.broken || !COMPRESSED.has(take.codec)) return;
+  const now = performance.now();
+  if (now - (state.levelAt || 0) < LEVEL_EVERY_MS) return;
+  state.levelAt = now;
+  state.link.send({ t: "level", v: Math.round(level * 100) / 100 });
+}
+
+function keepAudio(data) {
   const take = state.take;
   if (take) {
     take.chunks.push(data);
@@ -994,7 +1034,9 @@ function wire() {
       state.mic.release();
       return;
     }
-    // Retour au premier plan : prêt tout de suite, vérification en fond.
+    // Retour au premier plan : prêt tout de suite, vérification en fond. Une
+    // page restée ouverte en arrière-plan cherche aussi une nouvelle version.
+    navigator.serviceWorker?.getRegistration().then((registration) => registration?.update()).catch(() => {});
     if (state.link && !state.link.ready) beginOptimism();
     state.link?.wake();
     if (state.micAllowed && !state.scanner) state.mic.warm();
@@ -1033,7 +1075,8 @@ async function start() {
   // Rien n'est attendu avant de se connecter : nom et micro se précisent en fond.
   state.mic = new Mic({
     onChunk: sendAudio,
-    onLevel: renderLevel,
+    onEncoded: keepAudio,
+    onLevel,
   });
   state.link = new Link({ ...pairing, name: quickDeviceName() });
   state.link.addEventListener("status", ({ detail }) => {

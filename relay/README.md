@@ -21,7 +21,7 @@ l'ordinateur, avec ses propres réglages.
 | `web/` | Page du téléphone, sans dépendance ni étape de construction |
 | `web/js/main.js` | Écran, gestes du bouton, états renvoyés par l'ordinateur |
 | `web/js/link.js` | Connexion au relais, reconnexion automatique, file d'attente |
-| `web/js/mic.js`, `capture-worklet.js` | Micro : 16 kHz mono, paquets de 80 ms |
+| `web/js/mic.js`, `capture-worklet.js` | Micro : Opus/AAC (MediaRecorder) ou 16 kHz mono par paquets de 80 ms ; niveau sonore |
 | `web/js/scanner.js`, `scan-worker.js` | Scanner de code intégré (BarcodeDetector, sinon jsQR) |
 | `web/vendor/` | jsQR 1.4.0 minifié (Apache-2.0), pour Safari qui ne lit pas les QR |
 | `web/sw.js` | Ouverture instantanée depuis le cache, mise à jour en arrière-plan |
@@ -55,10 +55,21 @@ relais sans y être conservé.
 
 ## Protocole (`/ws`)
 
-Messages texte : JSON avec un champ `t`. Audio : messages binaires, 16 kHz,
-mono, du téléphone qui parle vers l'ordinateur, en **µ-law** (G.711, un octet
-par échantillon, 128 kbit/s) si l'ordinateur l'a annoncé par `caps`, sinon en
-PCM 16 bits little-endian (256 kbit/s, anciennes versions).
+Messages texte : JSON avec un champ `t`. Audio : messages binaires, du
+téléphone qui parle vers l'ordinateur, dans le format le plus léger que
+l'ordinateur annonce (`caps`) et que le navigateur sait produire :
+
+| Format (`codec`) | Contenu | Débit | Décodage |
+|---|---|---|---|
+| `webm` | Opus (MediaRecorder, morceaux de 250 ms) | ~3 Ko/s | ffmpeg, à l'arrêt |
+| `mp4` | AAC (Safari sans Opus) | ~4 Ko/s | ffmpeg, à l'arrêt |
+| `mulaw` | G.711, 16 kHz mono | 16 Ko/s | au fil de l'eau |
+| absent | PCM 16 bits LE, 16 kHz mono | 32 Ko/s | au fil de l'eau |
+
+Avec un format compressé, l'ordinateur ne reçoit pas de PCM : la page envoie
+le niveau sonore (`level {v}`, 5 fois par seconde) pour animer sa pilule.
+Constaté le 03/12/2026 : un téléphone Android n'envoyait que ~10 Ko/s
+pendant la prise, moins que le µ-law ; l'Opus passe en temps réel.
 
 Premier message de chaque connexion (10 s au plus) :
 
@@ -74,8 +85,9 @@ Premier message de chaque connexion (10 s au plus) :
 | ordinateur → relais | `allow` `{allowed}` | Nouvelle liste autorisée |
 | relais → téléphone | `ready` `{id, computer: {online, name}}` | Authentifié |
 | relais → téléphone | `computer` `{online, name}` | Ordinateur arrivé / parti |
-| ordinateur → téléphone | `caps` `{codecs}` | Formats audio lus par l'ordinateur (`mulaw`, `pcm16`), envoyé à chaque arrivée du téléphone |
-| téléphone → ordinateur | `start` `{mode, codec?}` | Début de prise (`dictation` ou `instruction`) ; `codec: "mulaw"` si choisi, absent = PCM |
+| ordinateur → téléphone | `caps` `{codecs}` | Formats audio lus par l'ordinateur (`webm`, `mp4`, `mulaw`, `pcm16`), envoyé à chaque arrivée du téléphone |
+| téléphone → ordinateur | `start` `{mode, codec?, retry?}` | Début de prise (`dictation` ou `instruction`) ; `codec` choisi, absent = PCM ; `retry` = renvoi |
+| téléphone → ordinateur | `level` `{v}` | Niveau sonore (formats compressés) |
 | téléphone → ordinateur | binaire | Audio de la prise |
 | téléphone → ordinateur | `mode` `{mode}` | Bascule pendant la prise |
 | téléphone → ordinateur | `stop` / `cancel` | Fin de prise / abandon |
