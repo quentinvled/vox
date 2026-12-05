@@ -131,9 +131,11 @@ class Settings:
     # Pendant l'ecoute, Espace bascule entre dictee et consigne (voir Pipeline).
     instruction_enabled: bool = True
     # Second raccourci : transcrit le son du systeme (ce que joue l'ordinateur)
-    # au lieu du micro. Toujours en bascule (appui = demarrer, appui = arreter).
-    # "" = desactive. Windows seulement (capture WASAPI loopback).
+    # au lieu du micro. "" = desactive. Windows seulement (WASAPI loopback).
     system_hotkey: str = "ctrl+win"
+    # Comportement propre a ce raccourci, independant de `hotkey_mode` :
+    # toggle (appui = demarrer, appui = arreter) | push_to_talk (maintenir).
+    system_hotkey_mode: str = "toggle"
 
     # --- Audio ---
     input_device: int | None = None

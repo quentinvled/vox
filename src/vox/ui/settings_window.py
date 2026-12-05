@@ -459,6 +459,14 @@ class SettingsWindow(QDialog):
         self.system_hotkey_combo.currentIndexChanged.connect(self._sync_system_hotkey_state)
         self.hotkey_combo.currentIndexChanged.connect(self._sync_system_hotkey_state)
         trigger_form.addRow("Son du PC", self.system_hotkey_combo)
+        self.system_mode_combo = NoWheelComboBox()
+        for key, name in HOTKEY_MODES:
+            self.system_mode_combo.addItem(name, key)
+        self.system_mode_combo.setToolTip(
+            "Comportement du raccourci du son du PC, indépendant de celui de la dictée."
+        )
+        self.system_mode_combo.currentIndexChanged.connect(self._sync_system_hotkey_state)
+        trigger_form.addRow("Comportement (son du PC)", self.system_mode_combo)
         self.system_hotkey_hint = QLabel("")
         self.system_hotkey_hint.setObjectName("hint")
         self.system_hotkey_hint.setWordWrap(True)
@@ -1450,11 +1458,13 @@ class SettingsWindow(QDialog):
     def _sync_system_hotkey_state(self) -> None:
         if sys.platform != "win32":
             self.system_hotkey_combo.setEnabled(False)
+            self.system_mode_combo.setEnabled(False)
             self.system_hotkey_hint.setText(
                 "Transcription du son du PC : disponible sous Windows seulement."
             )
             return
         system = self.system_hotkey_combo.currentData() or ""
+        self.system_mode_combo.setEnabled(bool(system))
         if not system:
             self.system_hotkey_hint.setText("Transcription du son du PC désactivée.")
             return
@@ -1465,10 +1475,19 @@ class SettingsWindow(QDialog):
                 "sinon il sera ignoré."
             )
             return
+        if self.system_mode_combo.currentData() == "push_to_talk":
+            how = (
+                "Maintiens la combinaison pour écouter le son de l'ordinateur "
+                "(vidéo, vocal, réunion… sans le micro), relâche pour arrêter"
+            )
+        else:
+            how = (
+                "Appuie une fois pour écouter le son de l'ordinateur (vidéo, vocal, "
+                "réunion… sans le micro), une seconde fois pour arrêter"
+            )
         self.system_hotkey_hint.setText(
-            "Appuie une fois pour écouter le son de l'ordinateur (vidéo, vocal, "
-            "réunion… sans le micro), une seconde fois pour arrêter : le texte "
-            "s'écrit dans la fenêtre active. 10 minutes au plus par prise."
+            f"{how} : le texte s'écrit dans la fenêtre active. "
+            "10 minutes au plus par prise."
         )
 
     def _start_capture(self) -> None:
@@ -1664,6 +1683,7 @@ class SettingsWindow(QDialog):
             self.custom_hotkey = settings.hotkey or "ctrl+shift"
         self._sync_hotkey_state()
         self._select_data(self.system_hotkey_combo, settings.system_hotkey or "")
+        self._select_data(self.system_mode_combo, settings.system_hotkey_mode or "toggle")
         self._sync_system_hotkey_state()
         self.enter_check.setChecked(settings.double_tap_enter)
         self.instruction_check.setChecked(settings.instruction_enabled)
@@ -1760,6 +1780,7 @@ class SettingsWindow(QDialog):
             hotkey=self._selected_hotkey(),
             hotkey_mode=self.hotkey_mode_combo.currentData(),
             system_hotkey=self.system_hotkey_combo.currentData() or "",
+            system_hotkey_mode=self.system_mode_combo.currentData() or "toggle",
             double_tap_enter=self.enter_check.isChecked(),
             instruction_enabled=self.instruction_check.isChecked(),
             autostart=self.autostart_check.isChecked(),

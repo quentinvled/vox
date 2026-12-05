@@ -19,7 +19,8 @@ revient à la dictée normale.
 appui démarre l'écoute de ce que joue l'ordinateur (vidéo, vocal, réunion),
 un second appui l'arrête, et le texte s'écrit dans la fenêtre active comme une
 dictée (10 minutes au plus par prise). Le raccourci se change ou se désactive
-dans **Réglages → Déclenchement → Son du PC**.
+dans **Réglages → Déclenchement → Son du PC**, avec son propre comportement
+(basculer ou maintenir pour écouter), indépendant de celui de la dictée.
 
 En mode dictée, une question est retranscrite, jamais exécutée. La reformulation
 sépare le texte des instructions et, si une question devient une réponse

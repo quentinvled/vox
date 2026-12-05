@@ -472,12 +472,15 @@ class VoxApp(QObject):
             self.settings.hotkey_mode,
             self.settings.double_tap_enter,
         )
-        # Toujours en bascule : un appui demarre, un appui arrete. Les
-        # evenements START et STOP sont donc lus comme un simple « appui ».
-        # La bascule n'emet rien si une autre touche a ete pressee pendant la
-        # combinaison (Ctrl+Win+→ change de bureau sans rien declencher).
+        # Comportement propre (system_hotkey_mode), independant de la dictee.
+        # En bascule, START et STOP sont lus comme un simple « appui » ; rien
+        # n'est emis si une autre touche a ete pressee pendant la combinaison
+        # (Ctrl+Win+→ change de bureau sans rien declencher). En push-to-talk,
+        # la meme situation annule la prise sans bruit.
         self.system_hotkey = HotkeyManager(
-            self.settings.system_hotkey or "ctrl+win", "toggle", False
+            self.settings.system_hotkey or "ctrl+win",
+            self._system_mode(),
+            False,
         )
         self.overlay = Overlay()
         self.overlay.set_instruction_available(self.settings.instruction_enabled)
@@ -504,6 +507,10 @@ class VoxApp(QObject):
     def system_hotkey_label(self) -> str:
         combo = self.settings.system_hotkey
         return HOTKEY_CHOICES.get(combo, combo)
+
+    def _system_mode(self) -> str:
+        mode = self.settings.system_hotkey_mode
+        return mode if mode in ("toggle", "push_to_talk") else "toggle"
 
     def _system_hotkey_wanted(self) -> bool:
         """Le second raccourci (son du systeme) doit-il etre ecoute ?"""
@@ -811,13 +818,19 @@ class VoxApp(QObject):
         if not self._system_hotkey_wanted():
             return
         self.system_hotkey.configure(
-            combo=self.settings.system_hotkey, mode="toggle", double_tap_enter=False
+            combo=self.settings.system_hotkey,
+            mode=self._system_mode(),
+            double_tap_enter=False,
         )
         self.system_hotkey.start()
         if self.system_hotkey.error:
             log.warning("Raccourci du son du système indisponible : %s", self.system_hotkey.error)
         else:
-            log.info("Raccourci du son du système actif : %s", self.settings.system_hotkey)
+            log.info(
+                "Raccourci du son du système actif : %s (%s)",
+                self.settings.system_hotkey,
+                self._system_mode(),
+            )
 
     def _system_recording(self) -> bool:
         return (
@@ -827,10 +840,28 @@ class VoxApp(QObject):
         )
 
     def _on_system_hotkey(self) -> None:
-        """Appui sur le raccourci du son du systeme : demarre ou arrete."""
+        """Appui (mode bascule) sur le raccourci du son du systeme."""
         if self._system_recording():
             self.pipeline.stop_recording()
             return
+        self._start_system_recording()
+
+    def _on_system_event(self, event: str) -> None:
+        """Evenement du raccourci du son du systeme, selon son comportement."""
+        if self._system_mode() == "toggle":
+            if event in (EVENT_START, EVENT_STOP):
+                self._on_system_hotkey()
+            return
+        # Maintenir pour écouter : relâcher arrête, une autre touche annule.
+        recording = self._system_recording()
+        if event == EVENT_START and not recording:
+            self._start_system_recording()
+        elif event == EVENT_STOP and recording:
+            self.pipeline.stop_recording()
+        elif event == EVENT_CANCEL and recording:
+            self.pipeline.cancel_recording()
+
+    def _start_system_recording(self) -> None:
         if self.call_recording:
             self._on_notice(
                 "info",
@@ -863,8 +894,7 @@ class VoxApp(QObject):
 
     def _drain_hotkey(self) -> None:
         for event in self.system_hotkey.drain():
-            if event in (EVENT_START, EVENT_STOP):
-                self._on_system_hotkey()
+            self._on_system_event(event)
         for event in self.hotkey.drain():
             if self._system_recording() and event in (EVENT_START, EVENT_STOP, EVENT_CANCEL):
                 # Le raccourci de la dictée ne doit pas couper (ni annuler) une
@@ -1026,6 +1056,8 @@ class VoxApp(QObject):
         if self._phone_session:
             return "Depuis le téléphone"
         if self._system_recording():
+            if self._system_mode() == "push_to_talk":
+                return f"Son du PC  ·  relâche {self.system_hotkey_label} pour arrêter"
             return f"Son du PC  ·  {self.system_hotkey_label} pour arrêter"
         return f"{self.hotkey_label} pour arreter"
 
@@ -2020,7 +2052,10 @@ class VoxApp(QObject):
             self._apply_theme()
             self.hotkey.stop()
             self._install_hotkey()
-        elif previous.system_hotkey != settings.system_hotkey:
+        elif (previous.system_hotkey, previous.system_hotkey_mode) != (
+            settings.system_hotkey,
+            settings.system_hotkey_mode,
+        ):
             self._install_system_hotkey()
 
         if previous.autostart != settings.autostart:

@@ -16,7 +16,7 @@ from PySide6.QtWidgets import QApplication
 
 from vox import models
 from vox.config import Settings
-from vox.hotkey import EVENT_START, EVENT_STOP
+from vox.hotkey import EVENT_CANCEL, EVENT_START, EVENT_STOP
 from vox.ui.settings_window import SettingsWindow
 
 
@@ -120,11 +120,54 @@ def test_system_hotkey_waits_for_a_mic_dictation(vox, monkeypatch) -> None:
     vox.pipeline.cancel_recording()
 
 
+def test_system_push_to_talk_is_independent_of_dictation_mode(vox) -> None:
+    # La dictée reste en bascule, le son du PC passe en « maintenir ».
+    vox.settings.hotkey_mode = "toggle"
+    vox.settings.system_hotkey_mode = "push_to_talk"
+
+    vox.system_hotkey.events.put(EVENT_START)
+    vox._drain_hotkey()
+    source = _FakeSystem.instances[-1]
+    assert vox._system_recording()
+    assert "relâche" in vox._recording_detail()
+
+    vox.system_hotkey.events.put(EVENT_STOP)
+    vox._drain_hotkey()
+    assert source.stopped
+    assert not vox.pipeline.recording
+
+
+def test_system_push_to_talk_cancels_on_other_key(vox) -> None:
+    vox.settings.system_hotkey_mode = "push_to_talk"
+    vox.system_hotkey.events.put(EVENT_START)
+    vox.system_hotkey.events.put(EVENT_CANCEL)
+    vox._drain_hotkey()
+    assert _FakeSystem.instances[-1].stopped
+    assert not vox.pipeline.recording
+
+
+def test_system_toggle_stays_toggle_when_dictation_is_push_to_talk(vox) -> None:
+    vox.settings.hotkey_mode = "push_to_talk"
+    vox.settings.system_hotkey_mode = "toggle"
+    vox.system_hotkey.events.put(EVENT_START)
+    vox._drain_hotkey()
+    assert vox._system_recording()
+    # Relâcher ne coupe rien en bascule : il faut un second appui.
+    vox.system_hotkey.events.put(EVENT_STOP)
+    vox._drain_hotkey()
+    assert not vox.pipeline.recording
+
+
 def test_settings_window_round_trips_system_hotkey(qapp) -> None:
-    window = SettingsWindow(Settings(system_hotkey="alt+shift"), models.fallback("openrouter"))
+    window = SettingsWindow(
+        Settings(system_hotkey="alt+shift", hotkey_mode="toggle", system_hotkey_mode="push_to_talk"),
+        models.fallback("openrouter"),
+    )
     try:
         assert window.system_hotkey_combo.currentData() == "alt+shift"
         assert window.values().system_hotkey == "alt+shift"
+        assert window.values().system_hotkey_mode == "push_to_talk"
+        assert window.values().hotkey_mode == "toggle"
         window._select_data(window.system_hotkey_combo, "")
         assert window.values().system_hotkey == ""
     finally:
