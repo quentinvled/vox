@@ -460,6 +460,10 @@ class VoxApp(QObject):
         # Prise en cours (ou en traitement) venue du telephone.
         self._phone_session = False
         self._phone_grace_until = 0.0
+        # Transcription du son du systeme (second raccourci) : enregistreur de
+        # la prise en cours ou de la derniere, recree a chaque prise pour suivre
+        # la sortie audio par defaut (casque branche entre-temps, etc.).
+        self._system_source: SystemRecorder | None = None
 
         self.pipeline = Pipeline(self.settings)
         self.phone = PhoneLink(self.settings, self)
@@ -467,6 +471,13 @@ class VoxApp(QObject):
             self.settings.hotkey,
             self.settings.hotkey_mode,
             self.settings.double_tap_enter,
+        )
+        # Toujours en bascule : un appui demarre, un appui arrete. Les
+        # evenements START et STOP sont donc lus comme un simple « appui ».
+        # La bascule n'emet rien si une autre touche a ete pressee pendant la
+        # combinaison (Ctrl+Win+→ change de bureau sans rien declencher).
+        self.system_hotkey = HotkeyManager(
+            self.settings.system_hotkey or "ctrl+win", "toggle", False
         )
         self.overlay = Overlay()
         self.overlay.set_instruction_available(self.settings.instruction_enabled)
@@ -488,6 +499,25 @@ class VoxApp(QObject):
     @property
     def hotkey_label(self) -> str:
         return HOTKEY_CHOICES.get(self.settings.hotkey, self.settings.hotkey)
+
+    @property
+    def system_hotkey_label(self) -> str:
+        combo = self.settings.system_hotkey
+        return HOTKEY_CHOICES.get(combo, combo)
+
+    def _system_hotkey_wanted(self) -> bool:
+        """Le second raccourci (son du systeme) doit-il etre ecoute ?"""
+        if sys.platform != "win32" or not self.settings.system_hotkey:
+            return False
+        if config_module.system_hotkey_conflict(self.settings):
+            log.warning(
+                "Raccourci du son du système ignoré : il chevauche celui de la "
+                "dictée (%s / %s).",
+                self.settings.system_hotkey,
+                self.settings.hotkey,
+            )
+            return False
+        return True
 
     def _wire(self) -> None:
         self.tray.toggle_requested.connect(self.pipeline.toggle)
@@ -757,6 +787,7 @@ class VoxApp(QObject):
             double_tap_enter=self.settings.double_tap_enter,
         )
         self.hotkey.start()
+        self._install_system_hotkey()
         if not self.hotkey.error:
             log.info(
                 "Raccourci global actif : %s (%s)",
@@ -775,8 +806,70 @@ class VoxApp(QObject):
             lambda: self._on_notice("error", self.hotkey.error or "Raccourci indisponible."),
         )
 
+    def _install_system_hotkey(self) -> None:
+        self.system_hotkey.stop()
+        if not self._system_hotkey_wanted():
+            return
+        self.system_hotkey.configure(
+            combo=self.settings.system_hotkey, mode="toggle", double_tap_enter=False
+        )
+        self.system_hotkey.start()
+        if self.system_hotkey.error:
+            log.warning("Raccourci du son du système indisponible : %s", self.system_hotkey.error)
+        else:
+            log.info("Raccourci du son du système actif : %s", self.settings.system_hotkey)
+
+    def _system_recording(self) -> bool:
+        return (
+            self.pipeline.recording
+            and self._system_source is not None
+            and self.pipeline.source is self._system_source
+        )
+
+    def _on_system_hotkey(self) -> None:
+        """Appui sur le raccourci du son du systeme : demarre ou arrete."""
+        if self._system_recording():
+            self.pipeline.stop_recording()
+            return
+        if self.call_recording:
+            self._on_notice(
+                "info",
+                "Enregistrement d'appel en cours : arrête-le avant de transcrire le son du PC.",
+            )
+            return
+        if self.pipeline.recording:
+            # Une dictée au micro (ou depuis le téléphone) est en cours.
+            return
+        if self.pipeline.busy:
+            self._on_notice("info", "Transcription en cours…")
+            return
+        info = sources.wasapi_loopback()
+        if not info:
+            self._on_notice(
+                "error",
+                "Son du PC introuvable : aucune sortie audio détectée.",
+            )
+            return
+        if self._system_source is not None:
+            self._system_source.close()
+        # Plus long que la dictée : on écoute souvent une vidéo ou un vocal.
+        # 10 min de WAV 16 kHz mono = 19 Mo, sous la limite des API (25 Mo).
+        max_seconds = min(600, max(300, self.settings.max_record_seconds))
+        self._system_source = SystemRecorder(info, max_seconds=max_seconds)
+        self._pending_enter = False
+        if not self.pipeline.start_recording(source=self._system_source):
+            self._system_source.close()
+            self._system_source = None
+
     def _drain_hotkey(self) -> None:
+        for event in self.system_hotkey.drain():
+            if event in (EVENT_START, EVENT_STOP):
+                self._on_system_hotkey()
         for event in self.hotkey.drain():
+            if self._system_recording() and event in (EVENT_START, EVENT_STOP, EVENT_CANCEL):
+                # Le raccourci de la dictée ne doit pas couper (ni annuler) une
+                # transcription du son du PC : seul son propre raccourci l'arrête.
+                continue
             if event == EVENT_START:
                 if self.call_recording:
                     if not self._call_warned_hotkey:
@@ -837,7 +930,10 @@ class VoxApp(QObject):
         # Depuis le telephone, la bascule passe par le telephone : l'Espace du
         # clavier reste a la personne qui utilise l'ordinateur.
         self.hotkey.set_armed(
-            recording and self.settings.instruction_enabled and not self._phone_session
+            recording
+            and self.settings.instruction_enabled
+            and not self._phone_session
+            and not self._system_recording()
         )
         if recording:
             self._recording_started_at = time.monotonic()
@@ -927,7 +1023,11 @@ class VoxApp(QObject):
         self.overlay.push_level(self.pipeline.source.level)
 
     def _recording_detail(self) -> str:
-        return "Depuis le téléphone" if self._phone_session else f"{self.hotkey_label} pour arreter"
+        if self._phone_session:
+            return "Depuis le téléphone"
+        if self._system_recording():
+            return f"Son du PC  ·  {self.system_hotkey_label} pour arrêter"
+        return f"{self.hotkey_label} pour arreter"
 
     def _tick_clock(self) -> None:
         elapsed = int(time.monotonic() - self._recording_started_at)
@@ -1920,6 +2020,8 @@ class VoxApp(QObject):
             self._apply_theme()
             self.hotkey.stop()
             self._install_hotkey()
+        elif previous.system_hotkey != settings.system_hotkey:
+            self._install_system_hotkey()
 
         if previous.autostart != settings.autostart:
             set_autostart(settings.autostart)
@@ -1964,6 +2066,9 @@ class VoxApp(QObject):
         self._audio_timer.stop()
         self._call_timer.stop()
         self.hotkey.stop()
+        self.system_hotkey.stop()
+        if self._system_source is not None:
+            self._system_source.close()
         self.phone.close()
         self._save_call_before_quit()
         # Les chargements appartiennent au controleur, pas a la fenetre des

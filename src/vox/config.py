@@ -82,6 +82,27 @@ HOTKEY_CHOICES: dict[str, str] = {
     "custom": "Personnalisé (enregistrer une combinaison)",
 }
 
+# Raccourci du son du systeme : les memes combinaisons, ou desactive.
+SYSTEM_HOTKEY_CHOICES: dict[str, str] = {
+    "": "Désactivé",
+    **{key: label for key, label in HOTKEY_CHOICES.items() if key != "custom"},
+}
+
+
+def system_hotkey_conflict(settings: Settings) -> bool:
+    """Vrai si le raccourci du son du systeme chevauche celui de la dictee.
+
+    La detection se fait par inclusion des modificateurs : Ctrl+Maj et
+    Ctrl+Alt+Maj se declencheraient ensemble. Le son du systeme est alors
+    ignore, la dictee garde la priorite.
+    """
+    system = {p for p in (settings.system_hotkey or "").split("+") if p}
+    dictation = {p for p in (settings.hotkey or "").split("+") if p}
+    if not system or not dictation:
+        return False
+    return system <= dictation or dictation <= system
+
+
 # Modificateurs acceptés dans une combinaison personnalisée.
 HOTKEY_MODIFIERS: dict[str, str] = dict(_MODIFIER_LABELS)
 
@@ -109,6 +130,10 @@ class Settings:
     double_tap_enter: bool = False
     # Pendant l'ecoute, Espace bascule entre dictee et consigne (voir Pipeline).
     instruction_enabled: bool = True
+    # Second raccourci : transcrit le son du systeme (ce que joue l'ordinateur)
+    # au lieu du micro. Toujours en bascule (appui = demarrer, appui = arreter).
+    # "" = desactive. Windows seulement (capture WASAPI loopback).
+    system_hotkey: str = "ctrl+win"
 
     # --- Audio ---
     input_device: int | None = None

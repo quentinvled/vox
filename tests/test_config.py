@@ -50,3 +50,26 @@ def test_explicit_choice_after_migration_is_kept() -> None:
         config.Settings(reword_enabled=False, extras={"reword_default_on": True})
     )
     assert config.load().reword_enabled is False
+
+
+def test_system_hotkey_defaults_to_ctrl_win() -> None:
+    assert config.Settings().system_hotkey == "ctrl+win"
+    assert "" in config.SYSTEM_HOTKEY_CHOICES
+    assert "custom" not in config.SYSTEM_HOTKEY_CHOICES
+
+
+@pytest.mark.parametrize(
+    ("dictation", "system", "conflict"),
+    [
+        ("ctrl+shift", "ctrl+win", False),
+        ("ctrl+shift", "ctrl+shift", True),
+        # Ctrl+Maj se déclencherait en appuyant sur Ctrl+Alt+Maj, et inversement.
+        ("ctrl+shift", "ctrl+alt+shift", True),
+        ("ctrl+alt+shift", "alt+shift", True),
+        ("ctrl+win", "alt+shift", False),
+        ("ctrl+shift", "", False),
+    ],
+)
+def test_system_hotkey_conflict(dictation: str, system: str, conflict: bool) -> None:
+    settings = config.Settings(hotkey=dictation, system_hotkey=system)
+    assert config.system_hotkey_conflict(settings) is conflict

@@ -40,9 +40,11 @@ from ..config import (
     HOTKEY_CHOICES,
     HOTKEY_MODIFIERS,
     KEY_FIELDS,
+    SYSTEM_HOTKEY_CHOICES,
     Settings,
     default_models,
     key_for,
+    system_hotkey_conflict,
 )
 from ..models import Catalogue
 from ..models import label as model_label
@@ -444,6 +446,23 @@ class SettingsWindow(QDialog):
             "pour montrer le mode, et un nouvel appui sur Espace revient à la dictée."
         )
         trigger_form.addRow("", self.instruction_check)
+
+        # Second raccourci : transcrire le son du PC (vidéo, vocal, appel…).
+        self.system_hotkey_combo = NoWheelComboBox()
+        for key, name in SYSTEM_HOTKEY_CHOICES.items():
+            self.system_hotkey_combo.addItem(name, key)
+        self.system_hotkey_combo.setToolTip(
+            "Un appui démarre l'écoute du son de l'ordinateur (ce que tu entends "
+            "dans tes haut-parleurs ou ton casque, sans le micro), un second appui "
+            "l'arrête : le texte s'écrit dans la fenêtre active, comme une dictée."
+        )
+        self.system_hotkey_combo.currentIndexChanged.connect(self._sync_system_hotkey_state)
+        self.hotkey_combo.currentIndexChanged.connect(self._sync_system_hotkey_state)
+        trigger_form.addRow("Son du PC", self.system_hotkey_combo)
+        self.system_hotkey_hint = QLabel("")
+        self.system_hotkey_hint.setObjectName("hint")
+        self.system_hotkey_hint.setWordWrap(True)
+        trigger_form.addRow("", self.system_hotkey_hint)
 
         self.autostart_check = QCheckBox("Lancer Vox au démarrage de la session")
         trigger_form.addRow("", self.autostart_check)
@@ -1428,6 +1447,30 @@ class SettingsWindow(QDialog):
                 "pour parler, relâcher pour insérer."
             )
 
+    def _sync_system_hotkey_state(self) -> None:
+        if sys.platform != "win32":
+            self.system_hotkey_combo.setEnabled(False)
+            self.system_hotkey_hint.setText(
+                "Transcription du son du PC : disponible sous Windows seulement."
+            )
+            return
+        system = self.system_hotkey_combo.currentData() or ""
+        if not system:
+            self.system_hotkey_hint.setText("Transcription du son du PC désactivée.")
+            return
+        probe = Settings(hotkey=self._selected_hotkey(), system_hotkey=system)
+        if system_hotkey_conflict(probe):
+            self.system_hotkey_hint.setText(
+                "⚠ Ce raccourci chevauche celui de la dictée : choisis-en un autre, "
+                "sinon il sera ignoré."
+            )
+            return
+        self.system_hotkey_hint.setText(
+            "Appuie une fois pour écouter le son de l'ordinateur (vidéo, vocal, "
+            "réunion… sans le micro), une seconde fois pour arrêter : le texte "
+            "s'écrit dans la fenêtre active. 10 minutes au plus par prise."
+        )
+
     def _start_capture(self) -> None:
         self._capturing = True
         self._captured = False
@@ -1439,6 +1482,7 @@ class SettingsWindow(QDialog):
         self._capturing = False
         self.capture_button.setEnabled(True)
         self._sync_hotkey_state()
+        self._sync_system_hotkey_state()
 
     def keyPressEvent(self, event: QKeyEvent) -> None:
         if not self._capturing:
@@ -1619,6 +1663,8 @@ class SettingsWindow(QDialog):
             self._select_data(self.hotkey_combo, settings.hotkey or "ctrl+shift")
             self.custom_hotkey = settings.hotkey or "ctrl+shift"
         self._sync_hotkey_state()
+        self._select_data(self.system_hotkey_combo, settings.system_hotkey or "")
+        self._sync_system_hotkey_state()
         self.enter_check.setChecked(settings.double_tap_enter)
         self.instruction_check.setChecked(settings.instruction_enabled)
         self.autostart_check.setChecked(settings.autostart)
@@ -1713,6 +1759,7 @@ class SettingsWindow(QDialog):
             vocabulary_prompt=self.vocabulary_edit.toPlainText().strip(),
             hotkey=self._selected_hotkey(),
             hotkey_mode=self.hotkey_mode_combo.currentData(),
+            system_hotkey=self.system_hotkey_combo.currentData() or "",
             double_tap_enter=self.enter_check.isChecked(),
             instruction_enabled=self.instruction_check.isChecked(),
             autostart=self.autostart_check.isChecked(),

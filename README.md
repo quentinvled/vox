@@ -15,6 +15,12 @@ je m'en occupe demain » et le texte inséré est le message fini. Un texte copi
 concis » réécrit ce qui est dans le presse-papier. Un nouvel appui sur Espace
 revient à la dictée normale.
 
+**Ctrl + Windows** transcrit le **son du PC** au lieu du micro (Windows) : un
+appui démarre l'écoute de ce que joue l'ordinateur (vidéo, vocal, réunion),
+un second appui l'arrête, et le texte s'écrit dans la fenêtre active comme une
+dictée (10 minutes au plus par prise). Le raccourci se change ou se désactive
+dans **Réglages → Déclenchement → Son du PC**.
+
 En mode dictée, une question est retranscrite, jamais exécutée. La reformulation
 sépare le texte des instructions et, si une question devient une réponse
 évidente, conserve le texte dicté à la place.

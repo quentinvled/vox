@@ -548,6 +548,11 @@ class SystemRecorder:
     def available(self) -> bool:
         return bool(self.info)
 
+    @property
+    def samplerate(self) -> int:
+        """Frequence du WAV produit (meme interface que `Recorder`)."""
+        return self.target_rate
+
     def elapsed(self) -> float:
         if not self._active:
             return 0.0

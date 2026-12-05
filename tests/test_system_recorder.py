@@ -165,3 +165,9 @@ def test_mic_recorder_writes_pcm_sink(tmp_path, monkeypatch) -> None:
     assert device.has_speech
     assert device.stop() == b""  # avec un sink, le WAV se finalise a cote
     assert not device.recording
+
+
+def test_system_recorder_exposes_samplerate_like_the_mic() -> None:
+    # La dictée lit `samplerate` pour calculer la durée de la prise.
+    recorder = SystemRecorder({"index": 3, "rate": 48000, "channels": 2})
+    assert recorder.samplerate == 16000

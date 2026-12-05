@@ -117,3 +117,33 @@ def test_space_filter_lets_every_other_key_through() -> None:
     assert hotkey._space_filter(_Event("ctrl", "down")) is True
     assert hotkey.drain() == []
 
+
+
+def test_system_hotkey_tap_ignores_ctrl_win_arrow() -> None:
+    # Raccourci du son du PC : bascule, et Ctrl+Win+→ (changer de bureau)
+    # ne doit rien déclencher.
+    hotkey = HotkeyManager(combo="ctrl+win", mode="toggle", min_tap_seconds=0.0)
+    hotkey._handle("ctrl", True)
+    hotkey._handle("left windows", True)
+    hotkey._handle("right", True)
+    hotkey._handle("right", False)
+    hotkey._handle("left windows", False)
+    hotkey._handle("ctrl", False)
+    assert hotkey.drain() == []
+
+    hotkey._handle("ctrl", True)
+    hotkey._handle("left windows", True)
+    hotkey._handle("left windows", False)
+    hotkey._handle("ctrl", False)
+    assert hotkey.drain() == [EVENT_START]
+
+
+def test_dictation_hotkey_ignores_system_combo() -> None:
+    # Les deux raccourcis écoutent en parallèle : Ctrl+Win ne déclenche pas
+    # la dictée sur Ctrl+Maj.
+    hotkey = _manager()
+    hotkey._handle("ctrl", True)
+    hotkey._handle("left windows", True)
+    hotkey._handle("left windows", False)
+    hotkey._handle("ctrl", False)
+    assert hotkey.drain() == []
